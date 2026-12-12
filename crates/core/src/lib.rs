@@ -1,4 +1,23 @@
-//! Core library for ace-music-rs.
+//! Core domain types, validation contracts, YAML configuration, and model manifest loader for
+//! `ace-music-rs` (`clade:DES-438`).
+
+pub mod config;
+pub mod error;
+pub mod manifest;
+pub mod types;
+
+pub use config::{
+    ATTRIBUTION_TEXT, ATTRIBUTION_URL, CONTEXT_FRAMES, DEFAULT_PORT, DEFAULT_REDO_FRAMES,
+    HOP_FRAMES, LM_CONTEXT_LIMIT, MAX_CAPTION_BYTES, MAX_DURATION_SECS, MAX_LYRICS_BYTES,
+    MAX_MUSIC_TOKENS, MUSIC_TOKEN_RATE_HZ, MUSIC_TOKEN_VOCAB, RuntimeConfig, SAMPLE_RATE,
+    SAMPLES_PER_FRAME, SharedConfig, WINDOW_FRAMES,
+};
+pub use error::{CoreError, CoreResult};
+pub use manifest::{DecoderConfig, DitConfig, LoopBoundaryConfig, ModelManifest};
+pub use types::{
+    Bpm, Caption, DurationSecs, ExecutionMode, GenerationRequest, LoopDepth, Lyrics, MusicToken,
+    SamplingParams, Seed, Stage, WeightPrecision,
+};
 
 /// Crate version, taken from `Cargo.toml` at compile time.
 ///

@@ -12,6 +12,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ace-music-metal-runtime.workspace = true
 ace-music-rs-core.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
