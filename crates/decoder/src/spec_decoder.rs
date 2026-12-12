@@ -1,11 +1,13 @@
 //! EAR-VAE2 2D `SpecDecoder` on native Apple Metal 3/4 (`clade:DES-438`, `clade:RES-186` §5).
 //!
-//! Architecture:
-//! 1. `bottleneck_block` (FP32 1D residual `128 -> 2048`) -> reshape `[T, F=8, C=256]`
-//! 2. `pre_split_block` (`256 -> 512`, `stride=(1,1)`, `F=8`) -> stereo split `L, R: [T, 8, 256]`
+//! Architecture (`width = 128`):
+//! 1. `bottleneck_block` (FP32 1D residual `128 -> 8192`) -> reshape `[T, F=8, C=1024]`
+//! 2. `pre_split_block` (`1024 -> 2048`, `stride=(1,1)`, `F=8`) -> stereo split `L, R: [T, 8,
+//!    1024]`
 //! 3. Shared 7-stage `decoder_stream[0..7]` executed sequentially per stereo channel to halve peak
-//!    unified memory (`F: 8 -> 16 -> 32 -> 64 -> 128 -> 512 -> 1024 -> 2048`, `T -> 4T`)
-//! 4. `output_conv` (`32 -> 2`, `7x7`, `pad=3`) -> FP32 centered 4096-pt iSTFT (`hop=480`).
+//!    unified memory (`F: 8 -> 16 -> 32 -> 64 -> 128 -> 512 -> 1024 -> 2048`, `T -> 4T`, `C: 1024
+//!    -> 1024 -> 512 -> 512 -> 512 -> 256 -> 256 -> 128`)
+//! 4. `output_conv` (`128 -> 2`, `7x7`, `pad=3`) -> FP32 centered 4096-pt iSTFT (`hop=480`).
 
 use std::sync::Arc;
 
@@ -121,11 +123,11 @@ pub struct DecoderBlockSpec {
     pub pad_f: usize,
 }
 
-/// Upstream 7-stage `decoder_stream[0..7]` geometry (`clade:RES-186` §5.1).
+/// Upstream 7-stage `decoder_stream[0..7]` geometry for `width = 128` (`clade:RES-186` §5.1).
 pub const EAR_VAE2_STREAM_SPECS: [DecoderBlockSpec; 7] = [
     DecoderBlockSpec {
-        c_in: 256,
-        c_out: 256,
+        c_in: 1_024,
+        c_out: 1_024,
         in_freq: 8,
         stride_t: 2,
         stride_f: 2,
@@ -135,8 +137,8 @@ pub const EAR_VAE2_STREAM_SPECS: [DecoderBlockSpec; 7] = [
         pad_f: 1,
     },
     DecoderBlockSpec {
-        c_in: 256,
-        c_out: 128,
+        c_in: 1_024,
+        c_out: 512,
         in_freq: 16,
         stride_t: 2,
         stride_f: 2,
@@ -146,8 +148,8 @@ pub const EAR_VAE2_STREAM_SPECS: [DecoderBlockSpec; 7] = [
         pad_f: 1,
     },
     DecoderBlockSpec {
-        c_in: 128,
-        c_out: 128,
+        c_in: 512,
+        c_out: 512,
         in_freq: 32,
         stride_t: 1,
         stride_f: 2,
@@ -157,8 +159,8 @@ pub const EAR_VAE2_STREAM_SPECS: [DecoderBlockSpec; 7] = [
         pad_f: 1,
     },
     DecoderBlockSpec {
-        c_in: 128,
-        c_out: 128,
+        c_in: 512,
+        c_out: 512,
         in_freq: 64,
         stride_t: 1,
         stride_f: 2,
@@ -168,8 +170,8 @@ pub const EAR_VAE2_STREAM_SPECS: [DecoderBlockSpec; 7] = [
         pad_f: 1,
     },
     DecoderBlockSpec {
-        c_in: 128,
-        c_out: 64,
+        c_in: 512,
+        c_out: 256,
         in_freq: 128,
         stride_t: 1,
         stride_f: 4,
@@ -179,8 +181,8 @@ pub const EAR_VAE2_STREAM_SPECS: [DecoderBlockSpec; 7] = [
         pad_f: 2,
     },
     DecoderBlockSpec {
-        c_in: 64,
-        c_out: 64,
+        c_in: 256,
+        c_out: 256,
         in_freq: 512,
         stride_t: 1,
         stride_f: 2,
@@ -190,8 +192,8 @@ pub const EAR_VAE2_STREAM_SPECS: [DecoderBlockSpec; 7] = [
         pad_f: 1,
     },
     DecoderBlockSpec {
-        c_in: 64,
-        c_out: 32,
+        c_in: 256,
+        c_out: 128,
         in_freq: 1024,
         stride_t: 1,
         stride_f: 2,
@@ -357,6 +359,7 @@ impl SpecDecoder {
     ///
     /// # Errors
     /// Returns [`DecoderError`] on missing tensor, shape mismatch, or Metal failure.
+    #[allow(clippy::too_many_lines)]
     pub fn from_safetensors(
         ctx: Arc<MetalContext>,
         reader: &SafetensorsReader,
@@ -365,6 +368,35 @@ impl SpecDecoder {
         chunk_frames: usize,
         chunk_overlap: usize,
     ) -> DecoderResult<Self> {
+        let check_shape = |name: &str, expected: &[usize]| -> DecoderResult<()> {
+            let info = reader
+                .info(name)
+                .ok_or_else(|| DecoderError::Shape(format!("missing decoder tensor '{name}'")))?;
+            if info.shape.as_slice() != expected {
+                return Err(DecoderError::Shape(format!(
+                    "decoder tensor '{name}' shape {:?} != expected {expected:?}",
+                    info.shape
+                )));
+            }
+            Ok(())
+        };
+
+        let bn_info = reader
+            .info("bottleneck_block.conv1.weight")
+            .ok_or_else(|| {
+                DecoderError::Shape(
+                    "missing decoder tensor 'bottleneck_block.conv1.weight'".to_owned(),
+                )
+            })?;
+        let &[bn_out, bn_in] = bn_info.shape.as_slice() else {
+            return Err(DecoderError::Shape(format!(
+                "invalid bottleneck_block.conv1.weight shape {:?}",
+                bn_info.shape
+            )));
+        };
+        check_shape("bottleneck_block.conv2.weight", &[bn_out, bn_out])?;
+        check_shape("bottleneck_block.shortcut.weight", &[bn_out, bn_in])?;
+
         let bottleneck = Bottleneck1dWeights {
             act1_alpha: reader.load_f32_buffer(&ctx, "bottleneck_block.act.alpha")?,
             act1_inv_beta: reader.load_f32_buffer(&ctx, "bottleneck_block.act.inverse_beta")?,
@@ -376,13 +408,26 @@ impl SpecDecoder {
             conv2_bias: reader.load_f32_buffer(&ctx, "bottleneck_block.conv2.bias")?,
             shortcut_weight: reader.load_f32_buffer(&ctx, "bottleneck_block.shortcut.weight")?,
             shortcut_bias: reader.load_f32_buffer(&ctx, "bottleneck_block.shortcut.bias")?,
-            in_channels: 128,
-            out_channels: 2_048,
+            in_channels: bn_in,
+            out_channels: bn_out,
         };
 
         let load_block = |prefix: &str,
                           spec: DecoderBlockSpec|
          -> DecoderResult<DecoderBlockWeights> {
+            check_shape(&format!("{prefix}.act.alpha"), &[spec.in_freq])?;
+            check_shape(
+                &format!("{prefix}.conv1.weight"),
+                &[spec.c_out, 3, 3, spec.c_in],
+            )?;
+            check_shape(
+                &format!("{prefix}.transposed_conv.weight"),
+                &[spec.c_out, spec.k_t, spec.k_f, spec.c_out],
+            )?;
+            check_shape(
+                &format!("{prefix}.projection.weight"),
+                &[spec.c_out, spec.c_in],
+            )?;
             Ok(DecoderBlockWeights {
                 spec,
                 act_alpha_f32: reader.load_f32_buffer(&ctx, &format!("{prefix}.act.alpha"))?,
@@ -403,8 +448,8 @@ impl SpecDecoder {
         };
 
         let pre_split_spec = DecoderBlockSpec {
-            c_in: 256,
-            c_out: 512,
+            c_in: 1_024,
+            c_out: 2_048,
             in_freq: 8,
             stride_t: 1,
             stride_f: 1,
@@ -420,6 +465,8 @@ impl SpecDecoder {
             stream.push(load_block(&format!("decoder_stream.{idx}"), spec)?);
         }
 
+        let last_c = EAR_VAE2_STREAM_SPECS.last().map_or(128, |spec| spec.c_out);
+        check_shape("output_conv.weight", &[2, 7, 7, last_c])?;
         let output_conv_weight_f16 = reader.load_f16_buffer(&ctx, "output_conv.weight")?;
         let output_conv_bias_f32 = reader.load_f32_buffer(&ctx, "output_conv.bias")?;
 
@@ -645,7 +692,7 @@ impl SpecDecoder {
             let out_elems = next_t * next_f * blk.spec.c_out;
             let next_buf = self.ctx.alloc_buffer(out_elems * 2)?;
             let arena_need =
-                (cur_t * cur_f * (blk.spec.c_in + blk.spec.c_out * 2) * 2).max(1024 * 1024);
+                (cur_t * cur_f * (blk.spec.c_in + blk.spec.c_out * 2) * 2 + 4096).max(1024 * 1024);
             let arena = ScratchArena::new(&self.ctx, arena_need)?;
 
             let batch = self.ctx.begin_batch()?;

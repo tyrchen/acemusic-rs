@@ -36,7 +36,11 @@ use crate::{
 
 /// Real-time lifecycle and streaming events emitted for one generation session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 #[non_exhaustive]
 pub enum SessionEvent {
     /// Generation started on the backend.
@@ -75,13 +79,19 @@ pub enum SessionEvent {
     },
     /// Incremental generation progress update.
     Progress {
+        /// Sub-phase identifier (`"lm"`, `"dit"`, `"vae"`, `"mastering"`).
+        phase: String,
+        /// Short human-readable status label for the current sub-step.
+        detail: String,
+        /// Overall estimated completion percentage (`0..=100`).
+        percent: u8,
         /// Acoustic semantic tokens generated so far.
         generated_tokens: usize,
         /// Target acoustic tokens from the plan.
         target_tokens: usize,
         /// Audio latent frames decoded to PCM so far.
         decoded_frames: usize,
-        /// Completed `DiT` window index.
+        /// Active or completed `DiT` window index.
         window_index: usize,
     },
     /// Newly committed stereo 48 kHz PCM chunk ready for streaming playback.
@@ -519,6 +529,16 @@ impl MetalMusicEngine {
         let mut recent_ids: Vec<u32> = Vec::with_capacity(target_tokens);
         let mut music_tokens: Vec<u16> = Vec::with_capacity(target_tokens);
 
+        on_event(SessionEvent::Progress {
+            phase: "lm".to_owned(),
+            detail: format!("LM 0/{target_tokens} tokens"),
+            percent: 15,
+            generated_tokens: 0,
+            target_tokens,
+            decoded_frames: 0,
+            window_index: 0,
+        });
+
         for step in 0..target_tokens {
             check_cancel(cancel)?;
             apply_stage_vocab_mask(&mut logits, Stage::Music, &self.vocab);
@@ -536,8 +556,14 @@ impl MetalMusicEngine {
                 recent_ids.push(next_id);
                 music_tokens.push(code);
             }
-            if step % 25 == 0 {
+            if step % 10 == 0 || step + 1 == target_tokens {
+                #[allow(clippy::cast_possible_truncation)]
+                let pct = (15 + (music_tokens.len().saturating_mul(47)) / target_tokens.max(1))
+                    .min(62) as u8;
                 on_event(SessionEvent::Progress {
+                    phase: "lm".to_owned(),
+                    detail: format!("LM {}/{target_tokens} tokens", music_tokens.len()),
+                    percent: pct,
                     generated_tokens: music_tokens.len(),
                     target_tokens,
                     decoded_frames: 0,
@@ -548,6 +574,16 @@ impl MetalMusicEngine {
                 logits = lm.forward_logits(lm_state, &[next_id], Stage::Music, &self.vocab)?;
             }
         }
+
+        on_event(SessionEvent::Progress {
+            phase: "dit".to_owned(),
+            detail: "Encoding DiT text & lyrics conditions".to_owned(),
+            percent: 62,
+            generated_tokens: music_tokens.len(),
+            target_tokens: music_tokens.len().max(1),
+            decoded_frames: 0,
+            window_index: 0,
+        });
 
         Ok((plan, abc_opt, music_tokens))
     }
@@ -586,21 +622,68 @@ impl MetalMusicEngine {
         let base_seed = request.seed.map_or(42u64, |s| s.0);
         let mut ttfa_ms: Option<u64> = None;
 
+        let total_tokens = tokens_u32.len();
         match request.mode {
             ExecutionMode::WholeSong => {
                 check_cancel(cancel)?;
-                let latents = dit.generate_window(
-                    &tokens_u32,
-                    &prefix_cond,
-                    prefix_len,
-                    base_seed,
-                    Some(DEFAULT_AB3_STEPS),
-                    shift,
-                    true,
-                    None,
-                )?;
+                let latents = dit
+                    .generate_window_with_progress(
+                        &tokens_u32,
+                        &prefix_cond,
+                        prefix_len,
+                        base_seed,
+                        Some(DEFAULT_AB3_STEPS),
+                        shift,
+                        true,
+                        None,
+                        |step, total_steps| {
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err(ace_music_dit::DitError::Shape(
+                                    "generation cancelled".to_owned(),
+                                ));
+                            }
+                            #[allow(clippy::cast_possible_truncation)]
+                            let pct =
+                                (62 + (step.saturating_mul(26)) / total_steps.max(1)).min(88) as u8;
+                            on_event(SessionEvent::Progress {
+                                phase: "dit".to_owned(),
+                                detail: format!("DiT diffusion step {step}/{total_steps}"),
+                                percent: pct,
+                                generated_tokens: total_tokens,
+                                target_tokens: total_tokens,
+                                decoded_frames: 0,
+                                window_index: 1,
+                            });
+                            Ok(())
+                        },
+                    )
+                    .map_err(|e| {
+                        if cancel.load(Ordering::Relaxed) {
+                            PipelineError::Cancelled
+                        } else {
+                            PipelineError::Dit(e)
+                        }
+                    })?;
                 check_cancel(cancel)?;
+                on_event(SessionEvent::Progress {
+                    phase: "vae".to_owned(),
+                    detail: format!("EAR-VAE2 decoding {total_tokens} frames"),
+                    percent: 90,
+                    generated_tokens: total_tokens,
+                    target_tokens: total_tokens,
+                    decoded_frames: 0,
+                    window_index: 1,
+                });
                 let pcm = decoder.decode_latents(&latents, tokens_u32.len())?;
+                on_event(SessionEvent::Progress {
+                    phase: "vae".to_owned(),
+                    detail: format!("EAR-VAE2 decoded {total_tokens} frames"),
+                    percent: 96,
+                    generated_tokens: total_tokens,
+                    target_tokens: total_tokens,
+                    decoded_frames: total_tokens,
+                    window_index: 1,
+                });
                 let elapsed = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 ttfa_ms = Some(elapsed);
                 on_event(SessionEvent::PcmChunk {
@@ -612,12 +695,14 @@ impl MetalMusicEngine {
                 Ok((pcm, ttfa_ms.unwrap_or(0)))
             }
             ExecutionMode::Streamed | ExecutionMode::Staged => {
+                // Pre-count windows so progress percentage and "window i/N" are exact.
+                let total_windows = estimate_streamed_windows(total_tokens);
                 let mut timeline = Timeline::streaming_default();
-                let mut full_left = Vec::with_capacity(tokens_u32.len() * SAMPLES_PER_FRAME);
-                let mut full_right = Vec::with_capacity(tokens_u32.len() * SAMPLES_PER_FRAME);
+                let mut full_left = Vec::with_capacity(total_tokens * SAMPLES_PER_FRAME);
+                let mut full_right = Vec::with_capacity(total_tokens * SAMPLES_PER_FRAME);
                 let mut window_index = 0usize;
 
-                while let Some(window) = timeline.next_window(tokens_u32.len(), true) {
+                while let Some(window) = timeline.next_window(total_tokens, true) {
                     check_cancel(cancel)?;
                     let slice = tokens_u32.get(window.start..window.end).ok_or_else(|| {
                         PipelineError::Timeline("window out of bounds".to_owned())
@@ -633,17 +718,78 @@ impl MetalMusicEngine {
                     } else {
                         None
                     };
-                    let latents = dit.generate_window(
-                        slice,
-                        &prefix_cond,
-                        prefix_len,
-                        base_seed.wrapping_add(window_index as u64),
-                        Some(DEFAULT_AB3_STEPS),
-                        shift,
-                        false,
-                        cont,
-                    )?;
+                    let decoded_so_far = timeline.latent_frames();
+                    let cur_win = window_index + 1;
+                    let total_win = total_windows.max(cur_win);
+                    let latents = dit
+                        .generate_window_with_progress(
+                            slice,
+                            &prefix_cond,
+                            prefix_len,
+                            base_seed.wrapping_add(window_index as u64),
+                            Some(DEFAULT_AB3_STEPS),
+                            shift,
+                            false,
+                            cont,
+                            |step, total_steps| {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err(ace_music_dit::DitError::Shape(
+                                        "generation cancelled".to_owned(),
+                                    ));
+                                }
+                                // Map windows across 62%..96% (DiT = 75% of each window, VAE =
+                                // 25%).
+                                #[allow(
+                                    clippy::cast_precision_loss,
+                                    clippy::cast_possible_truncation,
+                                    clippy::cast_sign_loss
+                                )]
+                                let win_frac = ((cur_win - 1) as f64
+                                    + 0.75 * (step as f64) / (total_steps.max(1) as f64))
+                                    / (total_win as f64);
+                                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                                let pct = (62.0 + win_frac * 34.0).round().clamp(62.0, 95.0) as u8;
+                                on_event(SessionEvent::Progress {
+                                    phase: "dit".to_owned(),
+                                    detail: format!(
+                                        "DiT window {cur_win}/{total_win} · step \
+                                         {step}/{total_steps}"
+                                    ),
+                                    percent: pct,
+                                    generated_tokens: total_tokens,
+                                    target_tokens: total_tokens,
+                                    decoded_frames: decoded_so_far,
+                                    window_index: cur_win,
+                                });
+                                Ok(())
+                            },
+                        )
+                        .map_err(|e| {
+                            if cancel.load(Ordering::Relaxed) {
+                                PipelineError::Cancelled
+                            } else {
+                                PipelineError::Dit(e)
+                            }
+                        })?;
                     check_cancel(cancel)?;
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss
+                    )]
+                    let vae_start_pct = (62.0
+                        + (((cur_win - 1) as f64 + 0.78) / (total_win as f64)) * 34.0)
+                        .round()
+                        .clamp(62.0, 95.0) as u8;
+                    on_event(SessionEvent::Progress {
+                        phase: "vae".to_owned(),
+                        detail: format!("EAR-VAE2 decoding window {cur_win}/{total_win}"),
+                        percent: vae_start_pct,
+                        generated_tokens: total_tokens,
+                        target_tokens: total_tokens,
+                        decoded_frames: decoded_so_far,
+                        window_index: cur_win,
+                    });
                     let pcm = decoder.decode_latents(&latents, slice.len())?;
                     let (offset, committed) = timeline.accept(window, &latents, &pcm, 0, 0)?;
                     if !committed.left.is_empty() {
@@ -662,9 +808,20 @@ impl MetalMusicEngine {
                         });
                     }
                     window_index += 1;
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss
+                    )]
+                    let done_pct = (62.0 + ((cur_win as f64) / (total_win as f64)) * 34.0)
+                        .round()
+                        .clamp(62.0, 96.0) as u8;
                     on_event(SessionEvent::Progress {
-                        generated_tokens: tokens_u32.len(),
-                        target_tokens: tokens_u32.len(),
+                        phase: "vae".to_owned(),
+                        detail: format!("Decoded window {cur_win}/{total_win}"),
+                        percent: done_pct,
+                        generated_tokens: total_tokens,
+                        target_tokens: total_tokens,
                         decoded_frames: timeline.latent_frames(),
                         window_index,
                     });
@@ -783,6 +940,15 @@ impl GenerationBackend for MetalMusicEngine {
         };
 
         check_cancel(cancel)?;
+        on_event(SessionEvent::Progress {
+            phase: "mastering".to_owned(),
+            detail: "Mastering -16 LUFS 24-bit WAV".to_owned(),
+            percent: 97,
+            generated_tokens: music_tokens.len(),
+            target_tokens: music_tokens.len(),
+            decoded_frames: music_tokens.len(),
+            window_index: 0,
+        });
         let (mastered_pcm, wav_bytes) = master_and_encode_wav(&raw_pcm)?;
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -953,7 +1119,13 @@ impl GenerationBackend for SyntheticMusicBackend {
                     });
                 }
                 window_index += 1;
+                #[allow(clippy::cast_possible_truncation)]
+                let pct = (30 + (timeline.latent_frames().saturating_mul(65)) / total_frames.max(1))
+                    .min(95) as u8;
                 on_event(SessionEvent::Progress {
+                    phase: "vae".to_owned(),
+                    detail: format!("Window {window_index}"),
+                    percent: pct,
                     generated_tokens: available,
                     target_tokens: total_frames,
                     decoded_frames: timeline.latent_frames(),
@@ -994,5 +1166,56 @@ impl GenerationBackend for SyntheticMusicBackend {
             ttfa_ms: ttfa_ms.unwrap_or(0),
             elapsed_ms,
         })
+    }
+}
+
+/// Computes the exact number of streaming `DiT` windows for `total_tokens` frames
+/// (`first_window = 256`, subsequent `hop = 512`).
+const fn estimate_streamed_windows(total_tokens: usize) -> usize {
+    if total_tokens == 0 {
+        0
+    } else if total_tokens <= 256 {
+        1
+    } else {
+        1 + (total_tokens - 256).div_ceil(512)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_serialize_session_events_in_camel_case() {
+        let ev = SessionEvent::Progress {
+            phase: "dit".to_owned(),
+            detail: "DiT window 1/2 · step 5/15".to_owned(),
+            percent: 72,
+            generated_tokens: 250,
+            target_tokens: 250,
+            decoded_frames: 128,
+            window_index: 1,
+        };
+        let json = serde_json::to_string(&ev).unwrap_or_default();
+        assert!(json.contains("\"type\":\"progress\""), "{json}");
+        assert!(json.contains("\"generatedTokens\":250"), "{json}");
+        assert!(json.contains("\"targetTokens\":250"), "{json}");
+        assert!(json.contains("\"decodedFrames\":128"), "{json}");
+        assert!(json.contains("\"windowIndex\":1"), "{json}");
+        assert!(json.contains("\"percent\":72"), "{json}");
+        assert!(json.contains("\"phase\":\"dit\""), "{json}");
+
+        let done = SessionEvent::Completed {
+            total_samples: 480_000,
+            duration_secs: 10.0,
+            wav_bytes: 2_880_044,
+            ttfa_ms: 1200,
+            elapsed_ms: 4500,
+        };
+        let done_json = serde_json::to_string(&done).unwrap_or_default();
+        assert!(done_json.contains("\"durationSecs\":10.0"), "{done_json}");
+        assert!(done_json.contains("\"ttfaMs\":1200"), "{done_json}");
+        assert!(done_json.contains("\"elapsedMs\":4500"), "{done_json}");
+        assert!(done_json.contains("\"wavBytes\":2880044"), "{done_json}");
     }
 }

@@ -110,7 +110,7 @@
 
   /* Grid Layout */
   .workspace-grid {
-    display: grid; grid-template-columns: minmax(380px, 490px) minmax(0, 1fr);
+    display: grid; grid-template-columns: minmax(380px, 470px) minmax(0, 1fr);
     gap: 18px; align-items: start;
   }
   .col { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
@@ -149,7 +149,7 @@
   }
   .preset-grid {
     display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px; max-height: 196px; overflow-y: auto; padding-right: 2px;
+    gap: 8px; max-height: 184px; overflow-y: auto; padding-right: 2px;
   }
   .preset-card {
     text-align: left; border: 1px solid var(--border); background: var(--bg);
@@ -165,7 +165,7 @@
   /* Form Controls */
   label.field-label {
     display: flex; align-items: center; justify-content: space-between;
-    font-size: 12.5px; font-weight: 600; color: var(--muted); margin: 12px 0 6px;
+    font-size: 12.5px; font-weight: 600; color: var(--muted); margin: 14px 0 6px;
   }
   label.field-label:first-child { margin-top: 0; }
   textarea, input[type="text"], input[type="number"], select {
@@ -175,36 +175,81 @@
   textarea:focus, input:focus, select:focus {
     border-color: var(--accent); background: var(--surface);
   }
-  textarea { resize: vertical; min-height: 78px; }
-  textarea.lyrics { min-height: 88px; font-family: var(--mono); font-size: 12.5px; }
+  textarea { resize: vertical; min-height: 82px; }
+  textarea.lyrics { min-height: 92px; font-family: var(--mono); font-size: 12.5px; }
 
-  .tag-row { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 6px; }
+  /* Segmented Mode Toggle (Instrumental vs Vocal) */
+  .seg-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-top: 12px;
+  }
+  .seg-control {
+    display: inline-flex; background: var(--surface-2); padding: 3px;
+    border-radius: 10px; border: 1px solid var(--border); gap: 2px;
+  }
+  .seg-btn {
+    border: none; background: transparent; color: var(--muted);
+    padding: 5px 12px; border-radius: 7px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; transition: all 0.14s;
+  }
+  .seg-btn.active {
+    background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm);
+  }
+
+  .tag-row { display: flex; gap: 5px; flex-wrap: wrap; margin: 8px 0 6px; }
   .mini-btn {
     border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
-    padding: 2px 8px; border-radius: 6px; font-size: 11.5px; font-family: var(--mono);
-    cursor: pointer;
+    padding: 3px 9px; border-radius: 6px; font-size: 11.5px; font-family: var(--mono);
+    cursor: pointer; transition: all 0.14s;
   }
   .mini-btn:hover { color: var(--text); border-color: var(--border-hi); }
-
-  .ctrl-grid {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px;
+  .mini-btn.active {
+    background: var(--accent-bg); color: var(--accent); border-color: var(--accent-border);
   }
+
   .range-row { display: flex; align-items: center; gap: 10px; }
   .range-row input[type="range"] { flex: 1; accent-color: var(--accent); }
-  .dur-pills { display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap; }
+  .dur-pills { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 
+  /* Collapsible Advanced Settings */
+  details.adv-box {
+    margin-top: 14px; border: 1px solid var(--border); border-radius: 11px;
+    background: var(--bg); overflow: hidden;
+  }
+  details.adv-box summary {
+    list-style: none; cursor: pointer; user-select: none;
+    padding: 9px 12px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; font-weight: 600; color: var(--muted);
+    transition: background 0.14s, color 0.14s;
+  }
+  details.adv-box summary::-webkit-details-marker { display: none; }
+  details.adv-box summary:hover { background: var(--surface-2); color: var(--text); }
+  .adv-chev { display: inline-block; transition: transform 0.18s; margin-right: 6px; }
+  details.adv-box[open] .adv-chev { transform: rotate(90deg); }
+  .adv-badge {
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    background: var(--surface); border: 1px solid var(--border);
+    padding: 1px 7px; border-radius: 999px;
+  }
+  .adv-body {
+    padding: 4px 12px 12px; border-top: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .ctrl-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 8px;
+  }
   .toggle-row {
     display: flex; align-items: center; justify-content: space-between;
     padding: 8px 10px; border-radius: 10px; background: var(--surface-2);
-    border: 1px solid var(--border); margin-top: 10px; font-size: 13px;
+    border: 1px solid var(--border); font-size: 12.5px;
   }
   .seed-row { display: flex; gap: 6px; }
   .seed-row input { flex: 1; }
 
   .btn-primary {
     width: 100%; margin-top: 14px; border: none; border-radius: 11px;
-    background: var(--accent); color: #fffaf6; font-weight: 700; font-size: 14.5px;
-    padding: 11px 16px; cursor: pointer; transition: background 0.15s, transform 0.08s;
+    background: var(--accent); color: #fffaf6; font-weight: 700; font-size: 15px;
+    padding: 12px 16px; cursor: pointer; transition: background 0.15s, transform 0.08s;
     box-shadow: 0 2px 8px rgba(201, 100, 66, 0.25);
   }
   .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
@@ -221,13 +266,17 @@
     border-radius: 9px; padding: 6px 12px; font-weight: 600; font-size: 12.5px; cursor: pointer;
   }
 
-  /* Stage & Progress */
-  .stage-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  /* Stage & Animated Progress */
+  .stage-pills {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px; margin-bottom: 12px;
+  }
+  @media (max-width: 680px) { .stage-pills { grid-template-columns: repeat(2, 1fr); } }
   .stage-pill {
-    flex: 1; min-width: 120px; padding: 8px 11px; border-radius: 10px;
+    padding: 8px 10px; border-radius: 10px;
     border: 1px solid var(--border); background: var(--bg);
     font-size: 12px; font-weight: 600; color: var(--muted);
-    display: flex; align-items: center; gap: 7px;
+    display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden;
   }
   .stage-pill.active {
     border-color: var(--accent); background: var(--accent-bg); color: var(--accent);
@@ -236,22 +285,54 @@
     border-color: rgba(45, 122, 86, 0.32); background: var(--ok-bg); color: var(--ok);
   }
   .progress-track {
-    height: 7px; border-radius: 999px; background: var(--surface-3); overflow: hidden;
+    height: 8px; border-radius: 999px; background: var(--surface-3); overflow: hidden;
+  }
+  @keyframes shimmer {
+    0% { background-position: 200% 0; }
+    100% { background-position: -200% 0; }
   }
   .progress-fill {
     height: 100%; width: 0%; background: var(--accent);
-    transition: width 0.22s ease-out;
+    transition: width 0.3s ease-out; border-radius: 999px;
   }
+  .progress-fill.running {
+    background: linear-gradient(90deg, var(--accent) 0%, #e18868 50%, var(--accent) 100%);
+    background-size: 200% 100%;
+    animation: shimmer 1.8s linear infinite;
+  }
+  .stage-status-row {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-top: 8px; min-height: 20px;
+  }
+  .stage-status-text {
+    font-size: 13px; color: var(--text); font-weight: 500;
+    display: inline-flex; align-items: center; gap: 7px;
+  }
+  @keyframes pulseDot {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.8); }
+  }
+  .live-pulse {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+    animation: pulseDot 1.2s ease-in-out infinite; flex-shrink: 0;
+  }
+  .stage-pct {
+    font-family: var(--mono); font-size: 12.5px; font-weight: 700; color: var(--accent);
+  }
+
   .telemetry {
     display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 8px; margin-top: 12px;
   }
   .metric {
     background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
-    padding: 8px 10px;
+    padding: 8px 10px; min-width: 0;
   }
-  .metric-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
-  .metric-v { font-family: var(--mono); font-size: 14px; font-weight: 700; margin-top: 2px; }
+  .metric-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.3px; }
+  .metric-v {
+    font-family: var(--mono); font-size: 13.5px; font-weight: 700; margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
 
   .plan-box {
     margin-top: 12px; padding: 11px 13px; border-radius: 10px;
@@ -282,8 +363,10 @@
   }
   .play-btn {
     border: none; background: var(--text); color: #fff; border-radius: 999px;
-    padding: 7px 16px; font-weight: 700; font-size: 13px; cursor: pointer;
+    padding: 8px 18px; font-weight: 700; font-size: 13px; cursor: pointer;
+    transition: opacity 0.14s, transform 0.08s;
   }
+  .play-btn:hover:not(:disabled) { opacity: 0.88; }
   .play-btn:disabled { opacity: 0.35; cursor: not-allowed; }
   .timecode { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
   .master-badge {
@@ -371,12 +454,12 @@
 
   <!-- STUDIO VIEW -->
   <main id="viewStudio" class="workspace-grid">
-    <!-- Left Column: Composer -->
+    <!-- Left Column: Effortless Composer -->
     <div class="col">
       <section class="card">
         <div class="section-head">
-          <h2 class="section-title"><span class="step-num">1</span><span data-i18n="presetsTitle">风格与配乐预设</span></h2>
-          <span class="muted" data-i18n="presetsHint">一键套用，支持 Motif 视频配乐</span>
+          <h2 class="section-title"><span class="step-num">1</span><span data-i18n="presetsTitle">风格灵感</span></h2>
+          <span class="muted" data-i18n="presetsHint">点击即用，内置 Motif 配乐</span>
         </div>
         <div id="catBar" class="cat-bar"></div>
         <div id="presetGrid" class="preset-grid"></div>
@@ -384,74 +467,88 @@
 
       <section class="card">
         <div class="section-head">
-          <h2 class="section-title"><span class="step-num">2</span><span data-i18n="promptTitle">音乐描述与歌词</span></h2>
+          <h2 class="section-title"><span class="step-num">2</span><span data-i18n="promptTitle">描述你想要的音乐</span></h2>
           <span class="muted">⌘/Ctrl + Enter</span>
         </div>
 
         <label class="field-label" for="captionInput">
-          <span data-i18n="captionLabel">音乐风格 / 编曲描述 (Caption)</span>
+          <span data-i18n="captionLabel">风格 / 情绪 / 乐器</span>
           <span id="captionLen" class="muted">0 / 4096</span>
         </label>
-        <textarea id="captionInput" placeholder="例如：Warm analog synthpop with crisp drums, lush Juno pads, and nostalgic lead hook"></textarea>
+        <textarea id="captionInput" placeholder="例如：温暖清透的木吉他与轻快鼓点，午后咖啡馆氛围"></textarea>
 
-        <label class="field-label" for="lyricsInput">
-          <span data-i18n="lyricsLabel">歌词 / 段落结构 (Lyrics)</span>
-          <span class="muted" data-i18n="lyricsHint">留空或 [Instrumental] 为纯音乐</span>
-        </label>
-        <div class="tag-row">
-          <button class="mini-btn" onclick="setInstrumental()">[Instrumental]</button>
-          <button class="mini-btn" onclick="insertTag('[Verse]\n')">+ [Verse]</button>
-          <button class="mini-btn" onclick="insertTag('[Chorus]\n')">+ [Chorus]</button>
-          <button class="mini-btn" onclick="insertTag('[Bridge]\n')">+ [Bridge]</button>
-          <button class="mini-btn" onclick="insertTag('[Outro]\n')">+ [Outro]</button>
+        <div class="seg-row">
+          <span class="muted" style="font-weight:600;" data-i18n="vocalLabel">人声与歌词</span>
+          <div class="seg-control">
+            <button id="btnInst" class="seg-btn active" onclick="setVocalMode(false)" data-i18n="modeInst">纯音乐</button>
+            <button id="btnVocal" class="seg-btn" onclick="setVocalMode(true)" data-i18n="modeVocal">加入歌词</button>
+          </div>
         </div>
-        <textarea id="lyricsInput" class="lyrics">[Instrumental]</textarea>
+
+        <div id="lyricsWrap" class="hidden">
+          <div class="tag-row">
+            <button class="mini-btn" onclick="insertTag('[Verse]\n')">+ [Verse]</button>
+            <button class="mini-btn" onclick="insertTag('[Chorus]\n')">+ [Chorus]</button>
+            <button class="mini-btn" onclick="insertTag('[Bridge]\n')">+ [Bridge]</button>
+            <button class="mini-btn" onclick="insertTag('[Outro]\n')">+ [Outro]</button>
+          </div>
+          <textarea id="lyricsInput" class="lyrics" placeholder="[Verse]&#10;写下你的歌词..."></textarea>
+        </div>
 
         <label class="field-label">
-          <span data-i18n="durationLabel">目标时长 (Duration)</span>
-          <span id="durationVal" style="font-family:var(--mono);color:var(--text);font-weight:700;">60s (1:00)</span>
+          <span data-i18n="durationLabel">时长</span>
+          <span id="durationVal" style="font-family:var(--mono);color:var(--text);font-weight:700;">30s (0:30)</span>
         </label>
         <div class="range-row">
-          <input id="durationRange" type="range" min="15" max="600" step="5" value="60" oninput="onDurationChange(this.value)" />
+          <input id="durationRange" type="range" min="15" max="600" step="5" value="30" oninput="onDurationChange(this.value)" />
         </div>
         <div class="dur-pills">
-          <button class="mini-btn" onclick="setDuration(30)">30s</button>
-          <button class="mini-btn" onclick="setDuration(60)">1m</button>
-          <button class="mini-btn" onclick="setDuration(120)">2m</button>
-          <button class="mini-btn" onclick="setDuration(240)">4m</button>
-          <button class="mini-btn" onclick="setDuration(600)">10m</button>
+          <button class="mini-btn" data-dur="30" onclick="setDuration(30)">30s</button>
+          <button class="mini-btn" data-dur="60" onclick="setDuration(60)">1m</button>
+          <button class="mini-btn" data-dur="120" onclick="setDuration(120)">2m</button>
+          <button class="mini-btn" data-dur="240" onclick="setDuration(240)">4m</button>
+          <button class="mini-btn" data-dur="600" onclick="setDuration(600)">10m</button>
         </div>
 
-        <div class="ctrl-grid">
-          <div>
-            <label class="field-label" for="bpmInput"><span data-i18n="bpmLabel">速度 BPM（可选）</span></label>
-            <input id="bpmInput" type="number" min="20" max="300" placeholder="Auto (20-300)" />
-          </div>
-          <div>
-            <label class="field-label" for="modeSelect"><span data-i18n="modeLabel">调度模式</span></label>
-            <select id="modeSelect">
-              <option value="streamed">Streamed (Fast TTFA)</option>
-              <option value="whole-song">Whole-Song (Full Context)</option>
-              <option value="staged">Staged (16 GB Low-RAM)</option>
-            </select>
-          </div>
-          <div>
-            <label class="field-label" for="seedInput"><span data-i18n="seedLabel">随机种子 (Seed)</span></label>
-            <div class="seed-row">
-              <input id="seedInput" type="number" min="0" placeholder="Random" />
-              <button class="btn-secondary" title="Randomize" onclick="randomizeSeed()">🎲</button>
+        <!-- Collapsible Advanced Settings (hidden by default for calm, natural UX) -->
+        <details id="advDetails" class="adv-box">
+          <summary>
+            <span><span class="adv-chev">▸</span><span data-i18n="advTitle">高级设置</span></span>
+            <span id="advSummary" class="adv-badge">自动</span>
+          </summary>
+          <div class="adv-body">
+            <div class="ctrl-grid">
+              <div>
+                <label class="field-label" for="bpmInput"><span data-i18n="bpmLabel">速度 BPM（留空自动）</span></label>
+                <input id="bpmInput" type="number" min="20" max="300" placeholder="Auto (20-300)" />
+              </div>
+              <div>
+                <label class="field-label" for="modeSelect"><span data-i18n="modeLabel">调度模式</span></label>
+                <select id="modeSelect">
+                  <option value="streamed">Streamed (默认推荐)</option>
+                  <option value="whole-song">Whole-Song (全局一致)</option>
+                  <option value="staged">Staged (低内存分阶段)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="seedInput"><span data-i18n="seedLabel">随机种子 (Seed)</span></label>
+                <div class="seed-row">
+                  <input id="seedInput" type="number" min="0" placeholder="Random" />
+                  <button class="btn-secondary" title="Randomize" onclick="randomizeSeed()">🎲</button>
+                </div>
+              </div>
+              <div style="display:flex;align-items:flex-end;">
+                <label class="toggle-row" style="width:100%;cursor:pointer;">
+                  <span data-i18n="abcToggle">ABC 乐谱中间层</span>
+                  <input id="abcCheck" type="checkbox" />
+                </label>
+              </div>
             </div>
           </div>
-          <div style="display:flex;align-items:flex-end;">
-            <label class="toggle-row" style="width:100%;margin-top:0;cursor:pointer;">
-              <span data-i18n="abcToggle">ABC 乐谱中间层</span>
-              <input id="abcCheck" type="checkbox" />
-            </label>
-          </div>
-        </div>
+        </details>
 
         <button id="composeBtn" class="btn-primary" onclick="startCompose()">
-          <span data-i18n="composeBtn">开始创作（原生 Metal 渲染）</span>
+          <span data-i18n="composeBtn">开始创作</span>
         </button>
       </section>
     </div>
@@ -460,24 +557,31 @@
     <div class="col">
       <section class="card">
         <div class="section-head">
-          <h2 class="section-title"><span class="step-num">3</span><span data-i18n="stageTitle">实时生成舞台</span></h2>
+          <h2 class="section-title"><span class="step-num">3</span><span data-i18n="stageTitle">实时生成状态</span></h2>
           <button id="cancelBtn" class="btn-danger hidden" onclick="cancelActive()" data-i18n="cancelBtn">取消生成</button>
         </div>
 
         <div class="stage-pills">
-          <div id="pillPlan" class="stage-pill"><span>1</span><span data-i18n="stagePlan">Plan 编曲计划</span></div>
-          <div id="pillAbc" class="stage-pill"><span>2</span><span data-i18n="stageAbc">ABC 乐谱</span></div>
-          <div id="pillMusic" class="stage-pill"><span>3</span><span data-i18n="stageMusic">25Hz LM + DiT + VAE2</span></div>
+          <div id="pillPlan" class="stage-pill"><span>1</span><span data-i18n="stagePlan">编曲计划</span></div>
+          <div id="pillLm" class="stage-pill"><span>2</span><span data-i18n="stageLm">声学序列</span></div>
+          <div id="pillDit" class="stage-pill"><span>3</span><span data-i18n="stageDit">DiT 扩散</span></div>
+          <div id="pillVae" class="stage-pill"><span>4</span><span data-i18n="stageVae">母带解码</span></div>
         </div>
 
         <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
-        <div id="stageMessage" class="muted" style="margin-top:8px;" data-i18n="idleHint">选择预设或输入音乐描述后点击「开始创作」。</div>
+        <div class="stage-status-row">
+          <div class="stage-status-text">
+            <span id="livePulse" class="live-pulse hidden"></span>
+            <span id="stageMessage" data-i18n="idleHint">选一个风格或写下描述，点击「开始创作」。</span>
+          </div>
+          <span id="stagePct" class="stage-pct"></span>
+        </div>
 
         <div class="telemetry">
-          <div class="metric"><div class="metric-k">TTFA</div><div id="mTtfa" class="metric-v">—</div></div>
-          <div class="metric"><div class="metric-k">Tokens</div><div id="mTokens" class="metric-v">0</div></div>
-          <div class="metric"><div class="metric-k">Frames</div><div id="mFrames" class="metric-v">0</div></div>
-          <div class="metric"><div class="metric-k">Elapsed</div><div id="mElapsed" class="metric-v">—</div></div>
+          <div class="metric"><div class="metric-k" data-i18n="mSubLabel">当前子步</div><div id="mPhase" class="metric-v">—</div></div>
+          <div class="metric"><div class="metric-k" data-i18n="mTokensLabel">声学 Token</div><div id="mTokens" class="metric-v">0</div></div>
+          <div class="metric"><div class="metric-k" data-i18n="mFramesLabel">已解码帧</div><div id="mFrames" class="metric-v">0</div></div>
+          <div class="metric"><div class="metric-k" data-i18n="mElapsedLabel">已耗时</div><div id="mElapsed" class="metric-v">—</div></div>
         </div>
 
         <div id="planBox" class="plan-box hidden">
@@ -489,7 +593,7 @@
 
       <section class="card">
         <div class="section-head">
-          <h2 class="section-title"><span class="step-num">4</span><span data-i18n="playerTitle">母带播放器与导出</span></h2>
+          <h2 class="section-title"><span class="step-num">4</span><span data-i18n="playerTitle">试听与导出</span></h2>
           <span class="master-badge">-16 LUFS · 24-bit · 48 kHz</span>
         </div>
 
@@ -497,21 +601,21 @@
           <canvas id="waveform" width="900" height="208"></canvas>
           <div class="player-bar">
             <div style="display:flex;align-items:center;gap:10px;">
-              <button id="playBtn" class="play-btn" disabled onclick="togglePlay()">▶ Play</button>
+              <button id="playBtn" class="play-btn" disabled onclick="togglePlay()">▶ 播放</button>
               <span id="timecode" class="timecode">0:00 / 0:00</span>
             </div>
             <span id="wavSize" class="muted" style="font-family:var(--mono);"></span>
           </div>
-          <audio id="audioEl" class="hidden"></audio>
+          <audio id="audioEl" class="hidden" preload="auto"></audio>
         </div>
 
         <div class="action-bar">
           <input id="saveTitleInput" type="text" placeholder="为作品命名以保存到本地曲库..." />
           <button id="saveLibBtn" class="btn-secondary" disabled onclick="saveCurrentToLibrary()" data-i18n="saveLibBtn">保存到曲库</button>
           <button id="downloadBtn" class="btn-secondary" disabled onclick="downloadCurrentWav()" data-i18n="downloadBtn">下载 WAV</button>
-          <button class="btn-secondary" onclick="copyCliCmd()" data-i18n="copyCliBtn">复制 CLI / Motif 命令</button>
+          <button class="btn-secondary" onclick="copyCliCmd()" data-i18n="copyCliBtn">复制 CLI 命令</button>
         </div>
-        <div id="cliPreview" class="cli-preview">acemusic compose "Warm analog synthpop" --duration 60 -o song.wav</div>
+        <div id="cliPreview" class="cli-preview">acemusic compose "Warm analog synthpop" --duration 30 -o output.wav</div>
       </section>
     </div>
   </main>
@@ -544,37 +648,55 @@
 const I18N = {
   zh: {
     tabStudio: "创作台", tabLibrary: "曲库", docsLink: "API & Motif 文档",
-    presetsTitle: "风格与配乐预设", presetsHint: "一键套用，内置 Motif 视频配乐",
-    promptTitle: "音乐描述与歌词", captionLabel: "音乐风格 / 编曲描述 (Caption)",
-    lyricsLabel: "歌词 / 段落结构 (Lyrics)", lyricsHint: "留空或 [Instrumental] 为纯音乐",
-    durationLabel: "目标时长 (Duration)", bpmLabel: "速度 BPM（可选）",
-    modeLabel: "调度模式", seedLabel: "随机种子 (Seed)", abcToggle: "ABC 乐谱中间层",
-    composeBtn: "开始创作（原生 Metal 渲染）", cancelBtn: "取消生成",
-    stageTitle: "实时生成舞台", stagePlan: "Plan 编曲计划", stageAbc: "ABC 乐谱",
-    stageMusic: "25Hz LM + DiT + VAE2", idleHint: "选择预设或输入音乐描述后点击「开始创作」。",
-    playerTitle: "母带播放器与导出", saveLibBtn: "保存到曲库", downloadBtn: "下载 WAV",
-    copyCliBtn: "复制 CLI 命令", libTitle: "本地持久化曲库",
+    presetsTitle: "风格灵感", presetsHint: "点击即用，内置 Motif 配乐",
+    promptTitle: "描述你想要的音乐", captionLabel: "风格 / 情绪 / 乐器",
+    vocalLabel: "人声与歌词", modeInst: "纯音乐", modeVocal: "加入歌词",
+    durationLabel: "时长", advTitle: "高级设置", advAuto: "自动",
+    bpmLabel: "速度 BPM（留空自动）", modeLabel: "调度模式", seedLabel: "随机种子 (Seed)", abcToggle: "ABC 乐谱中间层",
+    composeBtn: "开始创作", cancelBtn: "取消生成",
+    stageTitle: "实时生成状态", stagePlan: "编曲计划", stageLm: "声学序列", stageDit: "DiT 扩散", stageVae: "母带解码",
+    idleHint: "选一个风格或写下描述，点击「开始创作」。",
+    mSubLabel: "当前子步", mTokensLabel: "声学 Token", mFramesLabel: "已解码帧", mElapsedLabel: "已耗时",
+    playerTitle: "试听与导出", playLabel: "▶ 播放", pauseLabel: "❚❚ 暂停",
+    saveLibBtn: "保存到曲库", downloadBtn: "下载 WAV", copyCliBtn: "复制 CLI 命令", libTitle: "本地持久化曲库",
     catAll: "全部", catMotif: "Motif 配乐", catPop: "流行电子", catAcoustic: "原声器乐", catAmbient: "氛围专注",
     emptyLib: "曲库暂无保存作品。在「创作台」生成音乐后点击「保存到曲库」即可持久化。",
     remix: "载入创作台", del: "删除", dl: "下载 WAV", copied: "已复制到剪贴板",
-    savedOk: "已保存到本地曲库", cancelled: "已取消生成"
+    savedOk: "已保存到本地曲库", cancelled: "已取消生成",
+    msgSubmit: "正在启动本地 Apple Metal 推理...",
+    msgPlan: "正在分析风格并规划编曲（节拍 / 调性 / 结构）...",
+    msgAbc: "正在编写 ABC 符号乐谱...",
+    msgLm: "正在通过 Looped LM 生成 25Hz 声学序列...",
+    msgDit: "正在运行 DiT 扩散模型合成音频潜变量...",
+    msgVae: "正在通过 EAR-VAE2 解码 48 kHz 立体声波形...",
+    msgMastering: "正在进行 -16 LUFS 母带响度标准化与 24-bit WAV 封装...",
+    msgDone: "创作完成，点击下方按钮立即试听！"
   },
   en: {
     tabStudio: "Studio", tabLibrary: "Library", docsLink: "API & Motif Docs",
-    presetsTitle: "Style & Film-Score Presets", presetsHint: "One-click presets incl. Motif scoring",
-    promptTitle: "Caption & Lyrics", captionLabel: "Musical Description (Caption)",
-    lyricsLabel: "Lyrics / Structure", lyricsHint: "Leave empty or [Instrumental] for instrumental",
-    durationLabel: "Target Duration", bpmLabel: "Tempo BPM (Optional)",
-    modeLabel: "Schedule Mode", seedLabel: "Seed", abcToggle: "ABC Score Stage",
-    composeBtn: "Compose on Native Metal", cancelBtn: "Cancel",
-    stageTitle: "Live Generation Stage", stagePlan: "Plan (<think>)", stageAbc: "ABC Score",
-    stageMusic: "25Hz LM + DiT + VAE2", idleHint: "Pick a preset or write a caption, then click Compose.",
-    playerTitle: "Mastered Player & Export", saveLibBtn: "Save to Library", downloadBtn: "Download WAV",
-    copyCliBtn: "Copy CLI Command", libTitle: "Local Song Library",
+    presetsTitle: "Style Presets", presetsHint: "One-click vibes incl. Motif scoring",
+    promptTitle: "Describe Your Music", captionLabel: "Style / Mood / Instruments",
+    vocalLabel: "Vocals & Lyrics", modeInst: "Instrumental", modeVocal: "With Lyrics",
+    durationLabel: "Duration", advTitle: "Advanced Settings", advAuto: "Auto",
+    bpmLabel: "Tempo BPM (Optional)", modeLabel: "Schedule Mode", seedLabel: "Seed", abcToggle: "ABC Score Stage",
+    composeBtn: "Compose", cancelBtn: "Cancel",
+    stageTitle: "Live Progress", stagePlan: "Plan", stageLm: "Acoustic LM", stageDit: "DiT Diffusion", stageVae: "Master Decode",
+    idleHint: "Pick a preset or describe your music, then click Compose.",
+    mSubLabel: "Sub-step", mTokensLabel: "Tokens", mFramesLabel: "Decoded", mElapsedLabel: "Elapsed",
+    playerTitle: "Listen & Export", playLabel: "▶ Play", pauseLabel: "❚❚ Pause",
+    saveLibBtn: "Save to Library", downloadBtn: "Download WAV", copyCliBtn: "Copy CLI Command", libTitle: "Local Song Library",
     catAll: "All", catMotif: "Motif Score", catPop: "Pop & Synth", catAcoustic: "Acoustic", catAmbient: "Ambient",
     emptyLib: "No saved tracks yet. Generate a piece in Studio and click Save to Library.",
     remix: "Load in Studio", del: "Delete", dl: "Download WAV", copied: "Copied to clipboard",
-    savedOk: "Saved to local library", cancelled: "Generation cancelled"
+    savedOk: "Saved to local library", cancelled: "Generation cancelled",
+    msgSubmit: "Starting native Apple Metal inference...",
+    msgPlan: "Planning tempo, key, and arrangement...",
+    msgAbc: "Composing symbolic ABC score...",
+    msgLm: "Generating 25 Hz acoustic tokens with Looped LM...",
+    msgDit: "Running DiT flow-matching diffusion...",
+    msgVae: "Decoding 48 kHz stereo audio with EAR-VAE2...",
+    msgMastering: "Mastering to -16 LUFS 24-bit WAV...",
+    msgDone: "Ready to play!"
   }
 };
 
@@ -582,11 +704,14 @@ let lang = "zh";
 let presets = [];
 let activeCat = "all";
 let selectedPresetId = null;
+let vocalMode = false;
 let libraryItems = [];
 let activeSessionId = null;
 let activeEventSource = null;
 let currentWavUrl = null;
 let wavePeaks = null;
+let runStartedAt = 0;
+let elapsedTimer = null;
 
 const $ = (id) => document.getElementById(id);
 const audioEl = $("audioEl");
@@ -598,7 +723,7 @@ function toast(msg) {
   const el = $("toast");
   el.textContent = msg;
   el.classList.add("show");
-  setTimeout(() => el.classList.remove("show"), 2400);
+  setTimeout(() => el.classList.remove("show"), 2600);
 }
 function fmtTime(sec) {
   if (!isFinite(sec) || sec < 0) return "0:00";
@@ -607,7 +732,7 @@ function fmtTime(sec) {
   return `${m}:${String(s).padStart(2, "0")}`;
 }
 function fmtBytes(b) {
-  if (!b) return "";
+  if (!isFinite(b) || !b) return "";
   return b >= 1048576 ? `${(b / 1048576).toFixed(2)} MiB` : `${(b / 1024).toFixed(1)} KiB`;
 }
 
@@ -619,9 +744,11 @@ function setLang(next) {
     const key = el.getAttribute("data-i18n");
     if (I18N[lang][key]) el.textContent = I18N[lang][key];
   });
+  $("playBtn").textContent = audioEl.paused ? t("playLabel") : t("pauseLabel");
   renderCategories();
   renderPresets();
   renderLibrary();
+  updateAdvSummary();
 }
 
 function switchTab(tab) {
@@ -632,22 +759,31 @@ function switchTab(tab) {
   if (tab === "library") fetchLibrary();
 }
 
+function setVocalMode(isVocal) {
+  vocalMode = isVocal;
+  $("btnInst").classList.toggle("active", !isVocal);
+  $("btnVocal").classList.toggle("active", isVocal);
+  $("lyricsWrap").classList.toggle("hidden", !isVocal);
+  if (isVocal && $("lyricsInput").value.trim() === "[Instrumental]") {
+    $("lyricsInput").value = "";
+  }
+  updateCliPreview();
+}
+
 function onDurationChange(val) {
   const s = Number(val);
   $("durationVal").textContent = `${s}s (${fmtTime(s)})`;
+  document.querySelectorAll(".dur-pills .mini-btn").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.dur) === s);
+  });
   updateCliPreview();
 }
 function setDuration(s) {
   $("durationRange").value = String(s);
   onDurationChange(s);
 }
-function setInstrumental() {
-  $("lyricsInput").value = "[Instrumental]";
-  updateCliPreview();
-}
 function insertTag(tag) {
   const ta = $("lyricsInput");
-  if (ta.value.trim() === "[Instrumental]") ta.value = "";
   const sep = ta.value.length && !ta.value.endsWith("\n") ? "\n\n" : "";
   ta.value += sep + tag;
   ta.focus();
@@ -656,6 +792,21 @@ function insertTag(tag) {
 function randomizeSeed() {
   $("seedInput").value = String(Math.floor(Math.random() * 1_000_000));
   updateCliPreview();
+}
+
+function updateAdvSummary() {
+  const bits = [];
+  if ($("bpmInput").value) bits.push(`${$("bpmInput").value} BPM`);
+  if ($("modeSelect").value !== "streamed") bits.push($("modeSelect").value);
+  if ($("seedInput").value !== "") bits.push(`Seed ${$("seedInput").value}`);
+  if ($("abcCheck").checked) bits.push("ABC");
+  $("advSummary").textContent = bits.length ? bits.join(" · ") : t("advAuto");
+}
+
+function currentLyricsValue() {
+  if (!vocalMode) return "[Instrumental]";
+  const raw = $("lyricsInput").value.trim();
+  return raw || "[Instrumental]";
 }
 
 function buildCliCommand(opts) {
@@ -680,10 +831,11 @@ function buildCliCommand(opts) {
 function updateCliPreview() {
   const cap = $("captionInput").value;
   $("captionLen").textContent = `${new TextEncoder().encode(cap).length} / 4096`;
+  updateAdvSummary();
   const cmd = buildCliCommand({
     preset: selectedPresetId,
     caption: cap,
-    lyrics: $("lyricsInput").value,
+    lyrics: currentLyricsValue(),
     duration: Number($("durationRange").value),
     bpm: $("bpmInput").value ? Number($("bpmInput").value) : null,
     useAbc: $("abcCheck").checked,
@@ -715,7 +867,7 @@ function renderPresets() {
   $("presetGrid").innerHTML = filtered.map(p => `
     <button class="preset-card ${selectedPresetId === p.id ? "selected" : ""}" onclick="applyPreset('${p.id}')">
       <div class="preset-name">${lang === "zh" ? p.labelZh : p.label}</div>
-      <div class="preset-meta">${p.defaultBpm} BPM · ${p.defaultDurationSecs}s · ${p.instrumental ? "Inst" : "Vocal"}</div>
+      <div class="preset-meta">${p.defaultDurationSecs}s · ${p.instrumental ? (lang === "zh" ? "纯音乐" : "Inst") : (lang === "zh" ? "人声" : "Vocal")}</div>
     </button>
   `).join("");
 }
@@ -725,20 +877,59 @@ function applyPreset(id) {
   if (!p) return;
   selectedPresetId = p.id;
   $("captionInput").value = p.caption;
-  $("bpmInput").value = String(p.defaultBpm);
+  // Leave BPM as auto unless user explicitly customizes it in Advanced Settings.
+  $("bpmInput").value = "";
   setDuration(p.defaultDurationSecs);
-  if (p.instrumental) $("lyricsInput").value = "[Instrumental]";
+  setVocalMode(!p.instrumental);
   $("saveTitleInput").value = lang === "zh" ? p.labelZh : p.label;
   renderPresets();
   updateCliPreview();
 }
 
-function resetStageUI() {
-  ["pillPlan", "pillAbc", "pillMusic"].forEach(id => {
-    $(id).classList.remove("active", "done");
+function startElapsedClock() {
+  stopElapsedClock();
+  runStartedAt = Date.now();
+  $("mElapsed").textContent = "0:00";
+  $("livePulse").classList.remove("hidden");
+  $("progressFill").classList.add("running");
+  elapsedTimer = setInterval(() => {
+    const secs = (Date.now() - runStartedAt) / 1000;
+    $("mElapsed").textContent = fmtTime(secs);
+  }, 250);
+}
+
+function stopElapsedClock(finalMs) {
+  if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+  $("livePulse").classList.add("hidden");
+  $("progressFill").classList.remove("running");
+  if (typeof finalMs === "number" && isFinite(finalMs)) {
+    $("mElapsed").textContent = `${(finalMs / 1000).toFixed(1)}s`;
+  }
+}
+
+function setStagePills(activeStage) {
+  const order = ["pillPlan", "pillLm", "pillDit", "pillVae"];
+  const idx = order.indexOf(activeStage);
+  order.forEach((id, i) => {
+    const el = $(id);
+    el.classList.remove("active", "done");
+    if (activeStage === "allDone") el.classList.add("done");
+    else if (idx >= 0 && i < idx) el.classList.add("done");
+    else if (i === idx) el.classList.add("active");
   });
+}
+
+function setProgress(pct) {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  $("progressFill").style.width = `${clamped}%`;
+  $("stagePct").textContent = `${clamped}%`;
+}
+
+function resetStageUI() {
+  setStagePills("");
   $("progressFill").style.width = "0%";
-  $("mTtfa").textContent = "—";
+  $("stagePct").textContent = "";
+  $("mPhase").textContent = "—";
   $("mTokens").textContent = "0";
   $("mFrames").textContent = "0";
   $("mElapsed").textContent = "—";
@@ -750,19 +941,22 @@ function resetStageUI() {
 
 async function startCompose() {
   const caption = $("captionInput").value.trim();
-  if (!caption) { toast("Caption cannot be empty"); return; }
+  if (!caption) { toast(lang === "zh" ? "请先填写音乐描述" : "Caption cannot be empty"); return; }
 
   if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
   resetStageUI();
+  startElapsedClock();
+  setProgress(3);
   $("composeBtn").disabled = true;
   $("cancelBtn").classList.remove("hidden");
   $("saveLibBtn").disabled = true;
   $("downloadBtn").disabled = true;
-  $("stageMessage").textContent = lang === "zh" ? "正在提交至本地原生 Metal 引擎..." : "Submitting to native Metal engine...";
+  $("stageMessage").textContent = t("msgSubmit");
+  $("mPhase").textContent = "Init";
 
   const payload = {
     caption,
-    lyrics: $("lyricsInput").value,
+    lyrics: currentLyricsValue(),
     duration: Number($("durationRange").value),
     useAbc: $("abcCheck").checked,
     mode: $("modeSelect").value
@@ -781,6 +975,7 @@ async function startCompose() {
     activeSessionId = data.sessionId;
     subscribeSession(activeSessionId);
   } catch (err) {
+    stopElapsedClock();
     $("stageMessage").textContent = `Error: ${err.message}`;
     $("composeBtn").disabled = false;
     $("cancelBtn").classList.add("hidden");
@@ -797,48 +992,76 @@ function subscribeSession(sessionId) {
 
     if (ev.type === "stageChanged") {
       if (ev.stage === "plan") {
-        $("pillPlan").classList.add("active");
-        $("progressFill").style.width = "10%";
+        setStagePills("pillPlan");
+        setProgress(6);
+        $("mPhase").textContent = "Plan";
+        $("stageMessage").textContent = t("msgPlan");
       } else if (ev.stage === "abc") {
-        $("pillPlan").classList.replace("active", "done");
-        $("pillAbc").classList.add("active");
-        $("progressFill").style.width = "22%";
+        setStagePills("pillPlan");
+        setProgress(11);
+        $("mPhase").textContent = "ABC";
+        $("stageMessage").textContent = t("msgAbc");
       } else if (ev.stage === "music") {
-        $("pillPlan").classList.remove("active"); $("pillPlan").classList.add("done");
-        $("pillAbc").classList.remove("active"); $("pillAbc").classList.add("done");
-        $("pillMusic").classList.add("active");
-        $("progressFill").style.width = "35%";
+        setStagePills("pillLm");
+        setProgress(15);
+        $("mPhase").textContent = "LM";
+        $("stageMessage").textContent = t("msgLm");
       }
-      $("stageMessage").textContent = `Stage: ${ev.stage}`;
     } else if (ev.type === "planReady") {
-      $("pillPlan").classList.remove("active"); $("pillPlan").classList.add("done");
       $("planBox").classList.remove("hidden");
       const tags = [];
       if (ev.bpm) tags.push(`${ev.bpm} BPM`);
       if (ev.keyscale) tags.push(ev.keyscale);
       if (ev.timesignature) tags.push(`${ev.timesignature}/4`);
-      if (ev.language) tags.push(`lang:${ev.language}`);
-      tags.push(`${ev.durationSecs}s`);
-      $("planTags").innerHTML = tags.map(x => `<span class="plan-tag">${x}</span>`).join("");
+      if (ev.language && ev.language !== "unknown" && ev.language !== "zxx") tags.push(ev.language);
+      if (typeof ev.durationSecs === "number") tags.push(`${ev.durationSecs}s`);
+      $("planTags").innerHTML = tags.map(x => `<span class="plan-tag">${escapeHtml(x)}</span>`).join("");
       $("planCaption").textContent = ev.caption || "";
     } else if (ev.type === "abcReady" && ev.abc) {
       $("abcPre").textContent = ev.abc;
       $("abcPre").classList.remove("hidden");
     } else if (ev.type === "progress") {
-      $("mTokens").textContent = `${ev.generatedTokens}/${ev.targetTokens}`;
-      $("mFrames").textContent = String(ev.decodedFrames);
-      const frac = ev.targetTokens > 0 ? Math.min(1, (ev.generatedTokens + ev.decodedFrames) / (ev.targetTokens * 2)) : 0.5;
-      $("progressFill").style.width = `${Math.round(35 + frac * 60)}%`;
+      const gen = Number(ev.generatedTokens ?? 0);
+      const tgt = Number(ev.targetTokens ?? 0);
+      const dec = Number(ev.decodedFrames ?? 0);
+      const pct = Number(ev.percent ?? 0);
+      const phase = ev.phase || "lm";
+      const detail = ev.detail || "";
+
+      if (tgt > 0) $("mTokens").textContent = `${gen} / ${tgt}`;
+      $("mFrames").textContent = String(dec);
+      if (pct > 0) setProgress(pct);
+
+      if (phase === "lm") {
+        setStagePills("pillLm");
+        $("mPhase").textContent = detail || "LM";
+        $("stageMessage").textContent = lang === "zh"
+          ? `正在生成 25Hz 声学序列（${gen} / ${tgt} tokens）`
+          : `Generating 25 Hz acoustic tokens (${gen} / ${tgt})`;
+      } else if (phase === "dit") {
+        setStagePills("pillDit");
+        $("mPhase").textContent = detail.replace("DiT ", "") || "DiT";
+        $("stageMessage").textContent = detail || t("msgDit");
+      } else if (phase === "vae") {
+        setStagePills("pillVae");
+        $("mPhase").textContent = detail.replace("EAR-VAE2 ", "") || "VAE2";
+        $("stageMessage").textContent = detail || t("msgVae");
+      } else if (phase === "mastering") {
+        setStagePills("pillVae");
+        $("mPhase").textContent = "Mastering";
+        $("stageMessage").textContent = t("msgMastering");
+      }
     } else if (ev.type === "completed") {
       es.close(); activeEventSource = null;
-      ["pillPlan", "pillAbc", "pillMusic"].forEach(id => {
-        $(id).classList.remove("active"); $(id).classList.add("done");
-      });
-      $("progressFill").style.width = "100%";
-      $("mTtfa").textContent = `${ev.ttfaMs} ms`;
-      $("mElapsed").textContent = `${(ev.elapsedMs / 1000).toFixed(2)}s`;
-      $("wavSize").textContent = `${fmtBytes(ev.wavBytes)} · ${fmtTime(ev.durationSecs)}`;
-      $("stageMessage").textContent = lang === "zh" ? "母带处理完成，已就绪播放。" : "Mastered and ready to play.";
+      setStagePills("allDone");
+      setProgress(100);
+      stopElapsedClock(ev.elapsedMs);
+      $("mPhase").textContent = "Done";
+      if (typeof ev.durationSecs === "number") {
+        const sizeLabel = fmtBytes(ev.wavBytes);
+        $("wavSize").textContent = sizeLabel ? `${sizeLabel} · ${fmtTime(ev.durationSecs)}` : fmtTime(ev.durationSecs);
+      }
+      $("stageMessage").textContent = t("msgDone");
       $("composeBtn").disabled = false;
       $("cancelBtn").classList.add("hidden");
       $("saveLibBtn").disabled = false;
@@ -847,18 +1070,23 @@ function subscribeSession(sessionId) {
       fetchHealth();
     } else if (ev.type === "cancelled") {
       es.close(); activeEventSource = null;
+      stopElapsedClock();
       $("stageMessage").textContent = t("cancelled");
+      $("mPhase").textContent = "Cancelled";
       $("composeBtn").disabled = false;
       $("cancelBtn").classList.add("hidden");
     } else if (ev.type === "failed") {
       es.close(); activeEventSource = null;
-      $("stageMessage").textContent = `Error: ${ev.message}`;
+      stopElapsedClock();
+      $("stageMessage").textContent = `Error: ${ev.message || "unknown"}`;
+      $("mPhase").textContent = "Failed";
       $("composeBtn").disabled = false;
       $("cancelBtn").classList.add("hidden");
     }
   };
   es.onerror = () => {
     if (es.readyState === EventSource.CLOSED) {
+      stopElapsedClock();
       $("composeBtn").disabled = false;
       $("cancelBtn").classList.add("hidden");
     }
@@ -872,8 +1100,11 @@ async function cancelActive() {
 
 async function loadAudioIntoPlayer(url) {
   currentWavUrl = url;
+  audioEl.pause();
   audioEl.src = url;
+  audioEl.load();
   $("playBtn").disabled = false;
+  $("playBtn").textContent = t("playLabel");
   try {
     const resp = await fetch(url);
     const buf = await resp.arrayBuffer();
@@ -896,6 +1127,7 @@ async function loadAudioIntoPlayer(url) {
       if (peak > maxP) maxP = peak;
     }
     wavePeaks = peaks.map(v => v / maxP);
+    $("timecode").textContent = `0:00 / ${fmtTime(decoded.duration)}`;
     ac.close();
     drawWaveform(0);
   } catch {
@@ -925,11 +1157,18 @@ function drawWaveform(progress) {
 
 function togglePlay() {
   if (!currentWavUrl) return;
-  if (audioEl.paused) { audioEl.play(); } else { audioEl.pause(); }
+  if (audioEl.paused) {
+    audioEl.play().catch((err) => {
+      toast(lang === "zh" ? `播放失败：${err.message}` : `Playback failed: ${err.message}`);
+    });
+  } else {
+    audioEl.pause();
+  }
 }
 
-audioEl.addEventListener("play", () => { $("playBtn").textContent = "❚❚ Pause"; });
-audioEl.addEventListener("pause", () => { $("playBtn").textContent = "▶ Play"; });
+audioEl.addEventListener("play", () => { $("playBtn").textContent = t("pauseLabel"); });
+audioEl.addEventListener("pause", () => { $("playBtn").textContent = t("playLabel"); });
+audioEl.addEventListener("ended", () => { $("playBtn").textContent = t("playLabel"); drawWaveform(0); });
 audioEl.addEventListener("timeupdate", () => {
   const d = audioEl.duration || 0;
   const c = audioEl.currentTime || 0;
@@ -1029,7 +1268,9 @@ function remixLibraryItem(id) {
   if (!it) return;
   selectedPresetId = it.preset || null;
   $("captionInput").value = it.caption;
-  $("lyricsInput").value = it.lyrics || "[Instrumental]";
+  const hasLyrics = it.lyrics && it.lyrics.trim() && it.lyrics.trim() !== "[Instrumental]";
+  setVocalMode(Boolean(hasLyrics));
+  if (hasLyrics) $("lyricsInput").value = it.lyrics;
   if (it.bpm) $("bpmInput").value = String(it.bpm);
   setDuration(Math.max(15, Math.min(600, Math.round(it.durationSecs || 60))));
   if (it.seed != null) $("seedInput").value = String(it.seed);
@@ -1068,6 +1309,10 @@ document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !$("composeBtn").disabled) {
     startCompose();
   }
+  if (e.code === "Space" && !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(document.activeElement?.tagName) && !$("playBtn").disabled) {
+    e.preventDefault();
+    togglePlay();
+  }
 });
 
 (async function init() {
@@ -1080,7 +1325,11 @@ document.addEventListener("keydown", (e) => {
   } catch {}
   renderCategories();
   renderPresets();
-  if (presets.length) applyPreset(presets[0].id);
+  if (presets.length) {
+    applyPreset(presets[0].id);
+    // Start with a snappy 30s default so first-time generation feels responsive.
+    setDuration(30);
+  }
   fetchLibrary();
 })();
 </script>

@@ -966,6 +966,7 @@ async fn get_song_events(
         })?;
     let (replayed, mut rx) = state.app.actor.subscribe(&id)?;
     let actor = state.app.actor.clone();
+    let shutdown_notify = Arc::clone(&state.app.shutdown_notify);
     let activity_guard = state.app.activity.begin_request();
     let (tx, stream_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
 
@@ -985,20 +986,23 @@ async fn get_song_events(
             return;
         }
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let terminal = is_terminal(&ev);
-                    if tx.send(Ok(serialize_sse_event(&ev))).await.is_err() || terminal {
-                        break;
+            tokio::select! {
+                () = shutdown_notify.notified() => break,
+                res = rx.recv() => match res {
+                    Ok(ev) => {
+                        let terminal = is_terminal(&ev);
+                        if tx.send(Ok(serialize_sse_event(&ev))).await.is_err() || terminal {
+                            break;
+                        }
                     }
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(snap) = actor.snapshot(&id)
-                        && let Some(term) = terminal_event_from_snapshot(&snap)
-                    {
-                        let _ = tx.send(Ok(serialize_sse_event(&term))).await;
-                        break;
+                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(snap) = actor.snapshot(&id)
+                            && let Some(term) = terminal_event_from_snapshot(&snap)
+                        {
+                            let _ = tx.send(Ok(serialize_sse_event(&term))).await;
+                            break;
+                        }
                     }
                 }
             }

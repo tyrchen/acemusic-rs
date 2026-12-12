@@ -35,7 +35,7 @@ use half::bf16;
 use crate::{
     error::{DitError, DitResult},
     noise::seeded_noise,
-    solver::{DEFAULT_AB3_STEPS, OverlapContinuation, integrate_ab3},
+    solver::{DEFAULT_AB3_STEPS, OverlapContinuation, integrate_ab3, integrate_ab3_with_progress},
 };
 
 /// Formats the exact upstream `prompt_encoder` text conditioning string (`clade:RES-186` §4.1).
@@ -1442,6 +1442,40 @@ impl DitModel {
         full_context: bool,
         continuation: Option<OverlapContinuation<'_>>,
     ) -> DitResult<Vec<f32>> {
+        self.generate_window_with_progress(
+            music_tokens,
+            prefix_cond,
+            prefix_len,
+            seed,
+            steps,
+            shift,
+            full_context,
+            continuation,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Generates an audio latent window `[frames, latent_channels]` like [`Self::generate_window`]
+    /// while invoking `on_step(completed_step, total_steps)` after each ODE step (`1..=steps`).
+    ///
+    /// # Errors
+    /// Returns [`DitError`] on invalid inputs, cancellation via `on_step`, or GPU failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_window_with_progress<P>(
+        &self,
+        music_tokens: &[u32],
+        prefix_cond: &[bf16],
+        prefix_len: usize,
+        seed: u64,
+        steps: Option<usize>,
+        shift: f32,
+        full_context: bool,
+        continuation: Option<OverlapContinuation<'_>>,
+        on_step: P,
+    ) -> DitResult<Vec<f32>>
+    where
+        P: FnMut(usize, usize) -> DitResult<()>,
+    {
         let frames = music_tokens.len();
         let ch = self.cfg.latent_channels;
         // Upstream `dit.py:324, 330`: streaming windows draw noise with `WINDOW_FRAMES` (768) rows
@@ -1469,9 +1503,15 @@ impl DitModel {
             "running DiT AB3 flow-matching window"
         );
 
-        integrate_ab3(&init_noise, n_steps, shift, continuation, |x_t, t| {
-            self.predict_velocity(x_t, t, music_tokens, prefix_cond, prefix_len)
-        })
+        let _ = integrate_ab3::<fn(&[f32], f32) -> DitResult<Vec<f32>>>;
+        integrate_ab3_with_progress(
+            &init_noise,
+            n_steps,
+            shift,
+            continuation,
+            |x_t, t| self.predict_velocity(x_t, t, music_tokens, prefix_cond, prefix_len),
+            on_step,
+        )
     }
 }
 

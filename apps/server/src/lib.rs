@@ -208,10 +208,36 @@ pub async fn run_server_with_options(
         "ace-music-rs local Metal Studio & HTTP/SSE server listening"
     );
 
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(Arc::clone(&shutdown_notify)))
-        .await
-        .context("HTTP server terminated with error")?;
+    let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut server_task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = graceful_rx.await;
+            })
+            .await
+    });
+
+    tokio::select! {
+        res = &mut server_task => {
+            res.context("HTTP server task panicked")?
+                .context("HTTP server terminated with error")?;
+        }
+        () = shutdown_signal(Arc::clone(&shutdown_notify)) => {
+            // Wake SSE streams & idle watchdog and start draining open connections.
+            shutdown_notify.notify_waiters();
+            let _ = graceful_tx.send(());
+
+            // Browser tabs often hold idle HTTP/1.1 Keep-Alive sockets open indefinitely; cap the
+            // graceful HTTP drain at 2 seconds so Ctrl-C always returns promptly.
+            if tokio::time::timeout(Duration::from_secs(2), &mut server_task)
+                .await
+                .is_err()
+            {
+                tracing::info!("forcing close of idle keep-alive HTTP connections after 2s drain");
+                server_task.abort();
+            }
+        }
+    }
 
     shutdown_notify.notify_waiters();
     if let Some(handle) = watchdog {
@@ -219,7 +245,12 @@ pub async fn run_server_with_options(
     }
 
     tracing::info!("shutting down MusicActor and draining active Metal jobs");
-    actor.stop().await;
+    if tokio::time::timeout(Duration::from_secs(5), actor.stop())
+        .await
+        .is_err()
+    {
+        tracing::warn!("timed out waiting 5s for active Metal job to drain; exiting");
+    }
     Ok(())
 }
 

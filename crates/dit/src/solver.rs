@@ -148,10 +148,38 @@ pub fn integrate_ab3<F>(
     steps: usize,
     shift: f32,
     continuation: Option<OverlapContinuation<'_>>,
-    mut velocity_fn: F,
+    velocity_fn: F,
 ) -> DitResult<Vec<f32>>
 where
     F: FnMut(&[f32], f32) -> DitResult<Vec<f32>>,
+{
+    integrate_ab3_with_progress(
+        initial_noise,
+        steps,
+        shift,
+        continuation,
+        velocity_fn,
+        |_, _| Ok(()),
+    )
+}
+
+/// Integrates the flow-matching ODE like [`integrate_ab3`] while invoking `on_step(completed_step,
+/// total_steps)` after every integration interval (`1..=steps`). Returning an error from `on_step`
+/// aborts integration cleanly (e.g. cooperative cancellation).
+///
+/// # Errors
+/// Returns [`DitError`] if `velocity_fn` or `on_step` fails or returns non-finite output.
+pub fn integrate_ab3_with_progress<F, P>(
+    initial_noise: &[f32],
+    steps: usize,
+    shift: f32,
+    continuation: Option<OverlapContinuation<'_>>,
+    mut velocity_fn: F,
+    mut on_step: P,
+) -> DitResult<Vec<f32>>
+where
+    F: FnMut(&[f32], f32) -> DitResult<Vec<f32>>,
+    P: FnMut(usize, usize) -> DitResult<()>,
 {
     let grid = shifted_time_grid(steps, shift)?;
     let n = initial_noise.len();
@@ -228,6 +256,7 @@ where
                 }
             }
         }
+        on_step(step + 1, steps)?;
     }
 
     if let Some(cont) = continuation {
