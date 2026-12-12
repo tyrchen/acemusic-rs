@@ -1,0 +1,780 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>acemusic-rs — Zero-MLX Native Apple Metal ACE-Music-V1-Flash Engine</title>
+  <meta name="description" content="Pure Rust, Zero-MLX native Apple Metal 3 & Metal 4 NAX music engine, CLI, warm daemon, and offline Studio WebUI for ACE-Music-V1-Flash. Up to 10-minute 48 kHz 24-bit -16 LUFS songs locally on Mac." />
+  <style>
+    :root {
+      --bg: #faf8f5;
+      --bg-subtle: #f3efe8;
+      --surface: #ffffff;
+      --ink: #181715;
+      --muted: #5c5750;
+      --border: #e6dfd4;
+      --accent: #c85a32;
+      --accent-dark: #a64623;
+      --accent-soft: #faeae3;
+      --teal: #1d6f63;
+      --teal-soft: #e4f3f0;
+      --code-bg: #1e1c1a;
+      --code-ink: #f4efe8;
+      --shadow-sm: 0 2px 8px rgba(24, 23, 21, 0.05);
+      --shadow-md: 0 12px 32px rgba(24, 23, 21, 0.08);
+      --radius: 16px;
+      --radius-sm: 10px;
+      --mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; }
+    body {
+      font-family: var(--sans);
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .container { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+
+    /* Sticky Header */
+    header {
+      position: sticky; top: 0; z-index: 40;
+      background: rgba(250, 248, 245, 0.88);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav {
+      display: flex; align-items: center; justify-content: space-between;
+      height: 66px; gap: 16px;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px;
+      font-weight: 700; font-size: 18px; color: var(--ink); letter-spacing: -0.02em;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-mark {
+      width: 34px; height: 34px; border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), #e3824f);
+      color: #fff; display: grid; place-items: center;
+      font-size: 16px; font-weight: 800;
+      box-shadow: 0 4px 12px rgba(200, 90, 50, 0.25);
+    }
+    .nav-links {
+      display: flex; align-items: center; gap: 22px; font-size: 14px; font-weight: 500;
+    }
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--ink); text-decoration: none; }
+    @media (max-width: 820px) { .nav-links { display: none; } }
+
+    .nav-right { display: flex; align-items: center; gap: 10px; }
+    .lang-toggle {
+      display: inline-flex; background: var(--bg-subtle);
+      border: 1px solid var(--border); border-radius: 999px; padding: 3px;
+    }
+    .lang-btn {
+      border: none; background: transparent; color: var(--muted);
+      font-size: 12px; font-weight: 600; padding: 5px 11px;
+      border-radius: 999px; cursor: pointer; transition: all 0.15s ease;
+    }
+    .lang-btn.active { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-sm); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: 14px; font-weight: 600; padding: 12px 20px;
+      border-radius: 12px; border: 1px solid transparent; cursor: pointer;
+      transition: transform 0.12s ease, box-shadow 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover { text-decoration: none; transform: translateY(-1px); }
+    .btn-primary {
+      background: var(--accent); color: #fff;
+      box-shadow: 0 6px 18px rgba(200, 90, 50, 0.26);
+    }
+    .btn-primary:hover { background: var(--accent-dark); }
+    .btn-secondary {
+      background: var(--surface); color: var(--ink);
+      border-color: var(--border); box-shadow: var(--shadow-sm);
+    }
+    .btn-secondary:hover { background: var(--bg-subtle); }
+    .btn-sm { padding: 8px 14px; font-size: 13px; border-radius: 9px; }
+
+    /* Hero */
+    .hero { padding: 72px 0 56px; text-align: center; }
+    .hero-pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 14px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent-dark);
+      font-size: 12.5px; font-weight: 700; margin-bottom: 20px;
+      border: 1px solid rgba(200, 90, 50, 0.22);
+    }
+    .hero h1 {
+      font-size: clamp(32px, 5vw, 54px); font-weight: 800;
+      letter-spacing: -0.03em; line-height: 1.12; max-width: 860px; margin: 0 auto 18px;
+    }
+    .hero p.lead {
+      font-size: clamp(16px, 2vw, 19px); color: var(--muted);
+      max-width: 740px; margin: 0 auto 28px;
+    }
+    .hero-actions {
+      display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; margin-bottom: 26px;
+    }
+
+    .hero-install {
+      max-width: 680px; margin: 0 auto 36px;
+      background: var(--code-bg); color: var(--code-ink);
+      border-radius: 14px; padding: 12px 14px 12px 18px;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      box-shadow: var(--shadow-md); text-align: left;
+    }
+    .hero-install code {
+      font-family: var(--mono); font-size: 13.5px; overflow-x: auto; white-space: nowrap;
+    }
+    .copy-pill {
+      border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(255, 255, 255, 0.08);
+      color: #fff; font-size: 12px; font-weight: 600; padding: 6px 12px;
+      border-radius: 8px; cursor: pointer; flex-shrink: 0;
+    }
+    .copy-pill:hover { background: rgba(255, 255, 255, 0.16); }
+
+    /* Stat strip */
+    .stats {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px;
+      margin-top: 8px;
+    }
+    @media (max-width: 780px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+    .stat {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 18px; text-align: left;
+      box-shadow: var(--shadow-sm);
+    }
+    .stat-v { font-size: 26px; font-weight: 800; letter-spacing: -0.02em; color: var(--ink); }
+    .stat-k { font-size: 13px; color: var(--muted); margin-top: 4px; }
+
+    /* Sections */
+    section.sec { padding: 56px 0; border-top: 1px solid var(--border); }
+    .sec-tag {
+      font-size: 12px; font-weight: 700; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--accent); margin-bottom: 8px;
+    }
+    .sec h2 {
+      font-size: clamp(24px, 3.2vw, 34px); font-weight: 800;
+      letter-spacing: -0.025em; margin-bottom: 12px;
+    }
+    .sec p.sub { font-size: 16px; color: var(--muted); max-width: 740px; margin-bottom: 28px; }
+
+    /* Table */
+    .table-wrap {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); overflow-x: auto; box-shadow: var(--shadow-sm);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 13px 16px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { background: var(--bg-subtle); font-weight: 700; font-size: 13px; }
+    tr:last-child td { border-bottom: none; }
+    td.hi { font-weight: 700; color: var(--teal); background: rgba(29, 111, 99, 0.04); }
+
+    /* Pipeline Grid */
+    .pipe-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 28px;
+    }
+    @media (max-width: 820px) { .pipe-grid { grid-template-columns: 1fr; } }
+    .pipe-card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 20px; box-shadow: var(--shadow-sm);
+    }
+    .pipe-num {
+      display: inline-block; font-family: var(--mono); font-size: 11.5px; font-weight: 700;
+      padding: 2px 9px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-dark);
+      margin-bottom: 10px;
+    }
+    .pipe-card h3 { font-size: 17px; font-weight: 700; margin-bottom: 6px; }
+    .pipe-card p { font-size: 13.5px; color: var(--muted); }
+
+    /* Features Grid */
+    .feat-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px;
+    }
+    @media (max-width: 860px) { .feat-grid { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 580px) { .feat-grid { grid-template-columns: 1fr; } }
+    .feat {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 20px; box-shadow: var(--shadow-sm);
+    }
+    .feat h3 { font-size: 15.5px; font-weight: 700; margin-bottom: 6px; }
+    .feat p { font-size: 13.5px; color: var(--muted); }
+
+    /* Quickstart Tabs */
+    .tabs {
+      display: inline-flex; gap: 6px; background: var(--bg-subtle);
+      border: 1px solid var(--border); padding: 4px; border-radius: 12px; margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      border: none; background: transparent; color: var(--muted);
+      padding: 8px 14px; border-radius: 9px; font-size: 13.5px; font-weight: 600; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--surface); color: var(--ink); box-shadow: var(--shadow-sm); }
+    .code-panel {
+      position: relative; background: var(--code-bg); color: var(--code-ink);
+      border-radius: var(--radius); padding: 20px 22px; overflow-x: auto;
+      box-shadow: var(--shadow-md);
+    }
+    .code-panel pre { font-family: var(--mono); font-size: 13px; line-height: 1.65; }
+    .code-copy { position: absolute; top: 14px; right: 14px; }
+
+    /* Releases */
+    .release-latest {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 24px; box-shadow: var(--shadow-md);
+      margin-bottom: 16px;
+    }
+    .release-top {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 12px; margin-bottom: 14px;
+    }
+    .release-tag-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .badge-latest {
+      background: var(--teal-soft); color: var(--teal);
+      font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px;
+    }
+    .release-ver { font-family: var(--mono); font-size: 20px; font-weight: 800; }
+    .release-date { font-size: 13px; color: var(--muted); }
+    .release-summary {
+      font-size: 14px; color: var(--muted); white-space: pre-line; margin-bottom: 18px;
+    }
+    .asset-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+    .code-box {
+      background: var(--code-bg); color: var(--code-ink); border-radius: 10px;
+      padding: 12px 16px; font-family: var(--mono); font-size: 12.5px; overflow-x: auto;
+    }
+    .release-item {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px 18px; margin-bottom: 10px;
+      display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    }
+    .rel-status { font-size: 12.5px; color: var(--muted); margin-top: 8px; }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border); padding: 32px 0 48px;
+      font-size: 13.5px; color: var(--muted);
+    }
+    .foot-row {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 12px;
+    }
+    .foot-links { display: flex; gap: 18px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="#">
+        <span class="brand-mark">♫</span>
+        <span>acemusic-rs</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#compare" data-i18n="navCompare">Comparison</a>
+        <a href="#arch" data-i18n="navArch">Architecture</a>
+        <a href="#quickstart" data-i18n="navQuick">Quick Start</a>
+        <a href="#releases" data-i18n="navRel">Releases</a>
+      </nav>
+      <div class="nav-right">
+        <div class="lang-toggle">
+          <button id="btnEn" class="lang-btn active" onclick="setLang('en')">EN</button>
+          <button id="btnZh" class="lang-btn" onclick="setLang('zh')">中文</button>
+        </div>
+        <a class="btn btn-secondary btn-sm" href="https://github.com/tyrchen/acemusic-rs" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-pill">
+          <span data-i18n="heroPill">Zero-MLX · Pure Rust · Native Apple Metal 3.1 &amp; Metal 4 NAX</span>
+          <span id="heroInstallTag" style="font-family:var(--mono);opacity:0.85;">v0.1.0</span>
+        </div>
+        <h1 data-i18n="heroTitle">Full 10-Minute Songs Locally on Apple Silicon Metal.</h1>
+        <p class="lead" data-i18n="heroLead">
+          A single ~16 MB signed macOS executable for ACE-Music-V1-Flash — no Python, no PyTorch, no MLX. Built-in offline Studio WebUI, warm background daemon, resumable first-run model caching, and Motif/Agent JSON CLI.
+        </p>
+
+        <div class="hero-actions">
+          <a id="heroDownloadBtn" class="btn btn-primary" href="#releases" data-i18n="dlMac">Download macOS arm64</a>
+          <a class="btn btn-secondary" href="#quickstart" data-i18n="heroQuickBtn">Quick Start</a>
+          <a class="btn btn-secondary" href="https://github.com/tyrchen/acemusic-rs" target="_blank" rel="noopener">GitHub ↗</a>
+        </div>
+
+        <div class="hero-install">
+          <code id="heroInstallCmd">curl -fsSL https://tyrchen.github.io/acemusic-rs/install.sh | sh</code>
+          <button id="heroCopyBtn" class="copy-pill" onclick="copyHeroInstall()" data-i18n="copy">Copy</button>
+        </div>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="stat-v">~16 MB</div>
+            <div class="stat-k" data-i18n="statBin">Single signed macOS binary (171 KiB AOT Metal 3/4 shaders)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-v">10 min</div>
+            <div class="stat-k" data-i18n="statDur">Max song duration (48 kHz · 24-bit · -16 LUFS stereo)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-v">0 Python</div>
+            <div class="stat-k" data-i18n="statZero">No Python, no PyTorch, no MLX, auto-caches 15 files (~10.5 GB)</div>
+          </div>
+          <div class="stat">
+            <div class="stat-v">Studio + CLI</div>
+            <div class="stat-k" data-i18n="statUx">Offline ZH/EN WebUI, warm daemon, song library &amp; Motif JSON</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comparison -->
+    <section id="compare" class="sec">
+      <div class="container">
+        <div class="sec-tag" data-i18n="cmpTag">Why acemusic-rs</div>
+        <h2 data-i18n="cmpTitle">Zero-Dependency Native Metal vs. Python &amp; Cloud APIs</h2>
+        <p class="sub" data-i18n="cmpDesc">
+          Skip gigabyte virtualenvs, external metallib mismatches, and per-track API bills. Run the full 3-stage ACE-Music-V1-Flash model directly on Apple Silicon unified memory.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th data-i18n="colDim">Dimension</th>
+                <th data-i18n="colRs">acemusic-rs (Rust + Metal 3/4)</th>
+                <th data-i18n="colPy">Python Stack (PyTorch / MLX)</th>
+                <th data-i18n="colCloud">Cloud Music APIs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n="rDep">Runtime Dependencies</td>
+                <td class="hi" data-i18n="rDepRs">None (macOS system frameworks only)</td>
+                <td data-i18n="rDepPy">Python + PyTorch / MLX (~4+ GB venv)</td>
+                <td data-i18n="rDepCl">Internet + API key + billing</td>
+              </tr>
+              <tr>
+                <td data-i18n="rDist">Distribution Size</td>
+                <td class="hi" data-i18n="rDistRs">~16 MB binary (~7 MB .tar.gz, 171 KiB .metallib)</td>
+                <td data-i18n="rDistPy">Multi-GB env + external metallib</td>
+                <td data-i18n="rDistCl">Hosted service</td>
+              </tr>
+              <tr>
+                <td data-i18n="rModel">First-Run Model Download</td>
+                <td class="hi" data-i18n="rModelRs">Automatic pure-Rust Range resume (15 files, ~10.5 GB)</td>
+                <td data-i18n="rModelPy">Manual hf download (~23 GB full repo)</td>
+                <td data-i18n="rModelCl">Remote weights</td>
+              </tr>
+              <tr>
+                <td data-i18n="rLen">Max Song Length &amp; Lyrics</td>
+                <td class="hi" data-i18n="rLenRs">Up to 10 min · Vocals + Lyrics or Instrumental (-16 LUFS)</td>
+                <td data-i18n="rLenPy">Up to 10 min</td>
+                <td data-i18n="rLenCl">Typically 30 s – 2 min clips</td>
+              </tr>
+              <tr>
+                <td data-i18n="rStudio">Local Studio &amp; Agent CLI</td>
+                <td class="hi" data-i18n="rStudioRs">Offline Studio WebUI + warm daemon + Motif --json</td>
+                <td data-i18n="rStudioPy">Scripts / custom wiring</td>
+                <td data-i18n="rStudioCl">Separate web portal</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture -->
+    <section id="arch" class="sec">
+      <div class="container">
+        <div class="sec-tag" data-i18n="archTag">Architecture</div>
+        <h2 data-i18n="archTitle">3-Stage Native Apple Metal Pipeline</h2>
+        <p class="sub" data-i18n="archDesc">
+          Every stage from looped Gated DeltaNet language modeling to bidirectional flow-matching diffusion and 2D spectrogram decoding runs natively on Apple Metal 3.1 / Metal 4.0 NAX with #![forbid(unsafe_code)] across all domain crates.
+        </p>
+
+        <div class="pipe-grid">
+          <div class="pipe-card">
+            <span class="pipe-num">Stage 1 · crates/lm</span>
+            <h3 data-i18n="p1Title">Looped Qwen3.5-2B LM</h3>
+            <p data-i18n="p1Desc">24 physical layers (18 GDN + 6 Full Attention) with orthoinj loop boundaries, strict-FP32 GDN recurrent state, 3-stage FSM (&lt;think&gt; plan → optional &lt;abc&gt; → 25 Hz acoustic tokens).</p>
+          </div>
+          <div class="pipe-card">
+            <span class="pipe-num">Stage 2 · crates/dit</span>
+            <h3 data-i18n="p2Title">2B Flow-Matching DiT</h3>
+            <p data-i18n="p2Desc">Bidirectional Qwen3.5 tower with odd-layer reverse GDN scan, Layers 18–23 Audio Refiner, Threefry2x32 noise, 15-step AB3 ODE solver, and 240-locked + 16-redo streaming overlap.</p>
+          </div>
+          <div class="pipe-card">
+            <span class="pipe-num">Stage 3 · crates/decoder</span>
+            <h3 data-i18n="p3Title">EAR-VAE2 &amp; -16 LUFS Mastering</h3>
+            <p data-i18n="p3Desc">float4/half4 vectorized 2D Conv2d &amp; phase-grouped ConvTranspose2d, per-frequency SnakeBeta, strict-FP32 4096-pt centered iSTFT (hop 480), BS.1770 loudness mastering &amp; 24-bit WAV.</p>
+          </div>
+        </div>
+
+        <div class="feat-grid">
+          <div class="feat">
+            <h3 data-i18n="f1Title">Embedded Dual-Tier AOT Shaders</h3>
+            <p data-i18n="f1Desc">Compiles both Metal 3.1 (M1–M5, macOS 14+) and Metal 4.0 NAX (M5+, macOS 26+) into a single 171 KiB embedded .metallib — zero runtime shader mismatch.</p>
+          </div>
+          <div class="feat">
+            <h3 data-i18n="f2Title">Zero-Config Auto-Download</h3>
+            <p data-i18n="f2Desc">First run automatically fetches only the 15 required files (~10.5 GB) into ~/.acemusic/models with HTTP Range resume, retries, and HF_ENDPOINT / HF_TOKEN support.</p>
+          </div>
+          <div class="feat">
+            <h3 data-i18n="f3Title">Warm Daemon &amp; Idle Unload</h3>
+            <p data-i18n="f3Desc">acemusic daemon start keeps weights warm across CLI, Studio, and Motif calls, unloads Metal buffers after 30m idle to free RAM, and auto-reloads on the next request.</p>
+          </div>
+          <div class="feat">
+            <h3 data-i18n="f4Title">Calm Offline Studio WebUI</h3>
+            <p data-i18n="f4Desc">Bilingual ZH/EN creative studio with 12 presets, collapsible Advanced Settings, monotonic 4-stage live progress with ETA, Web Audio waveform player, and local library.</p>
+          </div>
+          <div class="feat">
+            <h3 data-i18n="f5Title">Motif &amp; Agent First-Class CLI</h3>
+            <p data-i18n="f5Desc">Clean --json output on stdout (all logs strictly on stderr), curated Motif film-score presets (motif-tech, motif-doc, motif-cinematic), and synchronous POST /v1/compose.</p>
+          </div>
+          <div class="feat">
+            <h3 data-i18n="f6Title">Safe Rust &amp; Security Hardened</h3>
+            <p data-i18n="f6Desc">#![forbid(unsafe_code)] across 7 of 8 workspace crates, loopback-only binding, constant-time 256-bit shutdown token, strict ID/path allowlists, and instant Ctrl-C exit.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start -->
+    <section id="quickstart" class="sec">
+      <div class="container">
+        <div class="sec-tag" data-i18n="quickTag">Quick Start</div>
+        <h2 data-i18n="quickTitle">Compose on Apple Metal in One Command</h2>
+        <p class="sub" data-i18n="quickDesc">
+          Install the signed Apple Silicon binary, launch the local Studio daemon, or call acemusic directly from scripts and Motif video workflows.
+        </p>
+
+        <div class="tabs">
+          <button class="tab-btn active" onclick="showTab('install', this)" data-i18n="tabInstall">One-Line Install</button>
+          <button class="tab-btn" onclick="showTab('studio', this)" data-i18n="tabStudio">Studio &amp; Daemon</button>
+          <button class="tab-btn" onclick="showTab('lyrics', this)" data-i18n="tabLyrics">Lyrics &amp; Motif CLI</button>
+        </div>
+
+        <div class="code-panel">
+          <button id="copyBtn" class="copy-pill code-copy" onclick="copyCode()" data-i18n="copy">Copy</button>
+          <pre id="codeDisplay"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- Releases -->
+    <section id="releases" class="sec">
+      <div class="container">
+        <div class="sec-tag" data-i18n="relTag">macOS Apple Silicon Releases</div>
+        <h2 data-i18n="relTitle">Signed Prebuilt Binary Downloads</h2>
+        <p class="sub" data-i18n="relDesc">
+          Every release ships a self-contained Apple Silicon aarch64-apple-darwin archive with SHA-256 checksums, synced from GitHub Releases.
+        </p>
+
+        <div id="releaseLatestMount"></div>
+        <div id="releaseHistoryMount"></div>
+        <div id="releaseStatus" class="rel-status"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container foot-row">
+      <div>
+        <strong>acemusic-rs</strong> · MIT License ·
+        <span data-i18n="footerCredit">Powered by ACE Music (acemusic.ai) &amp; Native Apple Metal 3/4</span>
+      </div>
+      <div class="foot-links">
+        <a href="https://acemusic.ai" target="_blank" rel="noopener">ACE Music</a>
+        <a href="https://github.com/tyrchen/acemusic-rs" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/tyrchen/acemusic-rs/releases" target="_blank" rel="noopener" data-i18n="footerRel">All Releases</a>
+        <a href="https://github.com/tyrchen/acemusic-rs/blob/master/README.zh-CN.md" target="_blank" rel="noopener">中文 README</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    const REPO = 'tyrchen/acemusic-rs';
+    let currentLang = 'en';
+    let currentTab = 'install';
+    let loadedReleases = [];
+
+    const I18N = {
+      en: {
+        navCompare: 'Comparison', navArch: 'Architecture', navQuick: 'Quick Start', navRel: 'Releases',
+        heroPill: 'Zero-MLX · Pure Rust · Native Apple Metal 3.1 & Metal 4 NAX',
+        heroTitle: 'Full 10-Minute Songs Locally on Apple Silicon Metal.',
+        heroLead: 'A single ~16 MB signed macOS executable for ACE-Music-V1-Flash — no Python, no PyTorch, no MLX. Built-in offline Studio WebUI, warm background daemon, resumable first-run model caching, and Motif/Agent JSON CLI.',
+        dlMac: 'Download macOS arm64', heroQuickBtn: 'Quick Start', copy: 'Copy', copied: 'Copied!',
+        statBin: 'Single signed macOS binary (171 KiB AOT Metal 3/4 shaders)',
+        statDur: 'Max song duration (48 kHz · 24-bit · -16 LUFS stereo)',
+        statZero: 'No Python, no PyTorch, no MLX — auto-caches 15 files (~10.5 GB)',
+        statUx: 'Offline ZH/EN Studio WebUI, warm daemon, library & Motif JSON',
+        cmpTag: 'Why acemusic-rs', cmpTitle: 'Zero-Dependency Native Metal vs. Python & Cloud APIs',
+        cmpDesc: 'Skip gigabyte virtualenvs, external metallib mismatches, and per-track API bills. Run the full 3-stage ACE-Music-V1-Flash model directly on Apple Silicon unified memory.',
+        colDim: 'Dimension', colRs: 'acemusic-rs (Rust + Metal 3/4)', colPy: 'Python Stack (PyTorch / MLX)', colCloud: 'Cloud Music APIs',
+        rDep: 'Runtime Dependencies', rDepRs: 'None (macOS system frameworks only)', rDepPy: 'Python + PyTorch / MLX (~4+ GB venv)', rDepCl: 'Internet + API key + billing',
+        rDist: 'Distribution Size', rDistRs: '~16 MB binary (~7 MB .tar.gz, 171 KiB .metallib)', rDistPy: 'Multi-GB env + external metallib', rDistCl: 'Hosted service',
+        rModel: 'First-Run Model Download', rModelRs: 'Automatic pure-Rust Range resume (15 files, ~10.5 GB)', rModelPy: 'Manual hf download (~23 GB full repo)', rModelCl: 'Remote weights',
+        rLen: 'Max Song Length & Lyrics', rLenRs: 'Up to 10 min · Vocals + Lyrics or Instrumental (-16 LUFS)', rLenPy: 'Up to 10 min', rLenCl: 'Typically 30 s – 2 min clips',
+        rStudio: 'Local Studio & Agent CLI', rStudioRs: 'Offline Studio WebUI + warm daemon + Motif --json', rStudioPy: 'Scripts / custom wiring', rStudioCl: 'Separate web portal',
+        archTag: 'Architecture', archTitle: '3-Stage Native Apple Metal Pipeline',
+        archDesc: 'Every stage from looped Gated DeltaNet language modeling to bidirectional flow-matching diffusion and 2D spectrogram decoding runs natively on Apple Metal 3.1 / Metal 4.0 NAX with #![forbid(unsafe_code)] across all domain crates.',
+        p1Title: 'Looped Qwen3.5-2B LM', p1Desc: '24 physical layers (18 GDN + 6 Full Attention) with orthoinj loop boundaries, strict-FP32 GDN recurrent state, and 3-stage FSM (<think> plan → optional <abc> → 25 Hz acoustic tokens).',
+        p2Title: '2B Flow-Matching DiT', p2Desc: 'Bidirectional Qwen3.5 tower with odd-layer reverse GDN scan, Layers 18–23 Audio Refiner, Threefry2x32 noise, 15-step AB3 ODE solver, and 240-locked + 16-redo streaming overlap.',
+        p3Title: 'EAR-VAE2 & -16 LUFS Mastering', p3Desc: 'float4/half4 vectorized 2D Conv2d & phase-grouped ConvTranspose2d, per-frequency SnakeBeta, strict-FP32 4096-pt centered iSTFT (hop 480), BS.1770 loudness mastering & 24-bit WAV.',
+        f1Title: 'Embedded Dual-Tier AOT Shaders', f1Desc: 'Compiles both Metal 3.1 (M1–M5, macOS 14+) and Metal 4.0 NAX (M5+, macOS 26+) into a single 171 KiB embedded .metallib — zero runtime shader mismatch.',
+        f2Title: 'Zero-Config Auto-Download', f2Desc: 'First run automatically fetches only the 15 required files (~10.5 GB) into ~/.acemusic/models with HTTP Range resume, retries, and HF_ENDPOINT / HF_TOKEN support.',
+        f3Title: 'Warm Daemon & Idle Unload', f3Desc: 'acemusic daemon start keeps weights warm across CLI, Studio, and Motif calls, unloads Metal buffers after 30m idle to free RAM, and auto-reloads on the next request.',
+        f4Title: 'Calm Offline Studio WebUI', f4Desc: 'Bilingual ZH/EN creative studio with 12 presets, collapsible Advanced Settings, monotonic 4-stage live progress with ETA, Web Audio waveform player, and local library.',
+        f5Title: 'Motif & Agent First-Class CLI', f5Desc: 'Clean --json output on stdout (all logs strictly on stderr), curated Motif film-score presets (motif-tech, motif-doc, motif-cinematic), and synchronous POST /v1/compose.',
+        f6Title: 'Safe Rust & Security Hardened', f6Desc: '#![forbid(unsafe_code)] across 7 of 8 workspace crates, loopback-only binding, constant-time 256-bit shutdown token, strict ID/path allowlists, and instant Ctrl-C exit.',
+        quickTag: 'Quick Start', quickTitle: 'Compose on Apple Metal in One Command',
+        quickDesc: 'Install the signed Apple Silicon binary, launch the local Studio daemon, or call acemusic directly from scripts and Motif video workflows.',
+        tabInstall: 'One-Line Install', tabStudio: 'Studio & Daemon', tabLyrics: 'Lyrics & Motif CLI',
+        relTag: 'macOS Apple Silicon Releases', relTitle: 'Signed Prebuilt Binary Downloads',
+        relDesc: 'Every release ships a self-contained Apple Silicon aarch64-apple-darwin archive with SHA-256 checksums, synced from GitHub Releases.',
+        latestBadge: 'Latest', dlSha: 'SHA-256', viewNotes: 'Release Notes',
+        relLive: 'Synced live from GitHub Releases API.',
+        relFallback: 'Showing bundled releases.json snapshot.',
+        footerCredit: 'Powered by ACE Music (acemusic.ai) & Native Apple Metal 3/4',
+        footerRel: 'All Releases'
+      },
+      zh: {
+        navCompare: '方案对比', navArch: '系统架构', navQuick: '快速开始', navRel: '发行版下载',
+        heroPill: '零 MLX · 纯 Rust · 原生 Apple Metal 3.1 & Metal 4 NAX',
+        heroTitle: '在 Apple Silicon 本地创作最长 10 分钟完整歌曲。',
+        heroLead: '基于 ACE-Music-V1-Flash 的纯 Rust 独立 macOS 签名二进制（仅 ~16 MB）—— 无需 Python、PyTorch 或 MLX。内置离线双语 Studio 创作台、常驻后台 Daemon、首次自动断点续传下载与 Motif/Agent JSON CLI。',
+        dlMac: '下载 macOS arm64', heroQuickBtn: '快速上手', copy: '复制', copied: '已复制！',
+        statBin: '单个已签名 macOS 二进制（内嵌 171 KiB AOT Metal 3/4 着色器）',
+        statDur: '单曲最长支持 10 分钟（48 kHz · 24-bit · -16 LUFS 立体声）',
+        statZero: '零 Python / PyTorch / MLX，首次仅自动缓存必需的 15 个文件（约 10.5 GB）',
+        statUx: '离线中英 Studio 创作台、热 Daemon、持久化曲库与 Motif JSON',
+        cmpTag: '为什么选择 acemusic-rs', cmpTitle: '零依赖原生 Metal 对比 Python 栈与云端 API',
+        cmpDesc: '告别数 GB 虚拟环境、外部 metallib 错配与按次计费的云端额度限制，直接在 Apple Silicon 统一内存运行完整的三阶段 ACE-Music-V1-Flash 引擎。',
+        colDim: '维度', colRs: 'acemusic-rs（纯 Rust + Metal 3/4）', colPy: 'Python 栈（PyTorch / MLX）', colCloud: '云端音乐 API',
+        rDep: '运行时依赖', rDepRs: '零依赖（仅 macOS 系统框架）', rDepPy: 'Python + PyTorch / MLX（4+ GB 环境）', rDepCl: '联网 + API Key + 按次计费',
+        rDist: '分发体积', rDistRs: '~16 MB 单二进制（.tar.gz 约 7 MB，内嵌 171 KiB）', rDistPy: '数 GB 环境 + 外部 metallib', rDistCl: '云端托管',
+        rModel: '首次模型下载', rModelRs: '纯 Rust 自动 Range 断点续传（仅 15 文件，约 10.5 GB）', rModelPy: '手动 hf 拉取全量仓库（约 23 GB）', rModelCl: '远程权重',
+        rLen: '时长与歌词支持', rLenRs: '最长 10 分钟 · 带歌词人声或纯音乐（-16 LUFS 母带）', rLenPy: '最长 10 分钟', rLenCl: '通常仅 30 秒 – 2 分钟片段',
+        rStudio: '本地创作台与 Agent CLI', rStudioRs: '离线 Studio WebUI + 常驻热 Daemon + Motif --json', rStudioPy: '命令行脚本 / 自行封装', rStudioCl: '独立网页端',
+        archTag: '底层架构', archTitle: '三阶段原生 Apple Metal 推理流水线',
+        archDesc: '从循环 Gated DeltaNet 音乐语言模型、双向 Flow-Matching DiT 到 2D 频谱解码与母带处理，全部原生运行于 Apple Metal 3.1 / 4.0 NAX，全部业务 crate 启用 #![forbid(unsafe_code)]。',
+        p1Title: 'Looped Qwen3.5-2B 语言模型', p1Desc: '24 个物理层（18 GDN + 6 Full Attention）带 orthoinj 正交循环注入、严格 FP32 GDN 递推状态与三阶段 FSM（<think> 编曲 → 可选 <abc> → 25 Hz 声学序列）。',
+        p2Title: '2B Flow-Matching DiT', p2Desc: '双向 Qwen3.5 主干（奇数层反向 GDN 扫描）、18–23 层 Audio Refiner、Threefry2x32 噪声、15 步 AB3 ODE 求解器与 240 锁定 + 16 过渡流式拼接。',
+        p3Title: 'EAR-VAE2 解码与 -16 LUFS 母带', p3Desc: 'float4 / half4 向量化 2D Conv2d 与分组 ConvTranspose2d、逐频点 SnakeBeta、严格 FP32 4096 点居中 iSTFT（hop 480）、BS.1770 响度标准化与 24-bit WAV。',
+        f1Title: '双档 AOT 着色器单文件内嵌', f1Desc: '编译期打包 Metal 3.1（M1–M5，macOS 14+）与 Metal 4.0 NAX（M5+，macOS 26+）至单个 171 KiB 内嵌 .metallib，彻底消除外部着色器错配。',
+        f2Title: '零配置自动断点续传', f2Desc: '首次运行自动仅拉取必需的 15 个文件（约 10.5 GB）至 ~/.acemusic/models，支持 HTTP Range 续传、自动重试与 HF_ENDPOINT / HF_TOKEN。',
+        f3Title: '常驻热 Daemon 与空闲卸载', f3Desc: 'acemusic daemon start 跨 CLI、Studio 与 Motif 共享常驻权重，空闲 30 分钟自动卸载 Metal 缓冲区释放内存，下次请求自动重载。',
+        f4Title: '克制优雅的离线 Studio WebUI', f4Desc: '中英双语创作台内置 12 组预设、默认折叠的「高级设置」、单调 4 阶段实时进度条与剩余时间估算、Web Audio 波形播放器与持久化曲库。',
+        f5Title: 'Motif 与 Coding Agent 一等支持', f5Desc: '--json 仅向 stdout 输出纯净 JSON（日志严格走 stderr），内置 Motif 视频配乐预设（motif-tech / motif-doc / motif-cinematic）及同步接口 POST /v1/compose。',
+        f6Title: '100% 安全核心与安全加固', f6Desc: '工作区 8 个 crate 中 7 个强制 #![forbid(unsafe_code)]，仅环回监听、256-bit 常量时间关机令牌、严格路径白名单与 Ctrl-C 秒级优雅退出。',
+        quickTag: '快速开始', quickTitle: '一条命令开启 Apple Metal 本地音乐创作',
+        quickDesc: '直接安装已签名的 Apple Silicon 二进制、启动本地 Studio 后台服务，或无缝接入 Motif 与自动化脚本。',
+        tabInstall: '一键安装', tabStudio: 'Studio 与后台 Daemon', tabLyrics: '带歌词人声 & Motif CLI',
+        relTag: 'macOS Apple Silicon 发行版', relTitle: '预编译已签名独立可执行文件',
+        relDesc: '每个版本均提供自包含的 aarch64-apple-darwin 压缩包与 SHA-256 校验文件，实时同步自 GitHub Releases。',
+        latestBadge: '最新版本', dlSha: 'SHA-256 校验', viewNotes: '更新日志',
+        relLive: '已实时同步 GitHub Releases API。',
+        relFallback: '当前展示内置 releases.json 快照。',
+        footerCredit: '基于 ACE Music (acemusic.ai) 与原生 Apple Metal 3/4 构建',
+        footerRel: '全部发行版'
+      }
+    };
+
+    function formatBytes(bytes) {
+      if (!bytes) return '';
+      const mb = bytes / (1024 * 1024);
+      return mb >= 1 ? `${mb.toFixed(1)} MB` : `${(bytes / 1024).toFixed(1)} KB`;
+    }
+    function formatDate(iso) {
+      if (!iso) return '';
+      try {
+        return new Date(iso).toLocaleDateString(currentLang === 'zh' ? 'zh-CN' : 'en-US', {
+          year: 'numeric', month: 'short', day: 'numeric'
+        });
+      } catch (_) { return iso.slice(0, 10); }
+    }
+    function escapeHtml(s) {
+      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function getCodeSnippets() {
+      const tag = loadedReleases[0]?.tag_name || 'v0.1.0';
+      if (currentLang === 'zh') {
+        return {
+          install: `# 1. 一键安装最新已签名 macOS Apple Silicon 二进制 (${tag}，支持 M1–M5 / macOS 14.0+)\ncurl -fsSL https://tyrchen.github.io/acemusic-rs/install.sh | sh\n\n# 2. 检查 Apple Metal 3/4 GPU 能力与内嵌 AOT 着色器\nacemusic info\n\n# 3. 零配置启动本地 Studio 创作台（首次自动断点续传下载 15 个权重文件，约 10.5 GB）\nacemusic serve --open`,
+          studio: `# 启动常驻后台热守护进程（默认空闲 30 分钟卸载 Metal 权重，下次调用自动热重载）\nacemusic daemon start --open\nacemusic daemon status\nacemusic daemon logs -f\n\n# 本地创作台：http://127.0.0.1:23765/\n# API & Motif 文档：http://127.0.0.1:23765/docs\n\n# 随时优雅停止后台进程\nacemusic daemon stop`,
+          lyrics: `# 生成 1 分 30 秒带歌词人声歌曲（自动复用本地热 Daemon，存入曲库并播放）\nacemusic compose "Cheerful upbeat children's sing-along with acoustic guitar, glockenspiel, and bright female vocal" \\\n  --lyrics-file bus_song.lyrics.txt \\\n  --duration 90 --bpm 114 --save "Little Red Bus" -o bus.wav --play\n\n# Motif / Agent 静默调用（纯净 JSON 输出至 stdout，日志走 stderr）\nacemusic compose --preset motif-tech --duration 90 --seed 42 -o build/zh/score.wav --json`
+        };
+      }
+      return {
+        install: `# 1. One-line install for Apple Silicon macOS (${tag}, M1–M5 / macOS 14.0+)\ncurl -fsSL https://tyrchen.github.io/acemusic-rs/install.sh | sh\n\n# 2. Probe native Apple Metal 3/4 GPU & embedded AOT shaders\nacemusic info\n\n# 3. Launch offline ACE Music Studio (auto-downloads 15 files ~10.5 GB on first run)\nacemusic serve --open`,
+        studio: `# Start persistent background warm daemon (unloads Metal weights after 30m idle)\nacemusic daemon start --open\nacemusic daemon status\nacemusic daemon logs -f\n\n# Studio WebUI : http://127.0.0.1:23765/\n# API & Motif  : http://127.0.0.1:23765/docs\n\n# Graceful shutdown\nacemusic daemon stop`,
+        lyrics: `# Generate a 90-second vocal song with lyrics (auto-reuses warm daemon, saves & plays)\nacemusic compose "Cheerful upbeat children's sing-along with acoustic guitar, glockenspiel, and bright female vocal" \\\n  --lyrics-file bus_song.lyrics.txt \\\n  --duration 90 --bpm 114 --save "Little Red Bus" -o bus.wav --play\n\n# Motif / Agent invocation (clean JSON on stdout, diagnostics on stderr)\nacemusic compose --preset motif-tech --duration 90 --seed 42 -o build/en/score.wav --json`
+      };
+    }
+
+    function copyHeroInstall() {
+      const text = document.getElementById('heroInstallCmd').textContent;
+      navigator.clipboard?.writeText(text).then(() => {
+        const btn = document.getElementById('heroCopyBtn');
+        btn.textContent = I18N[currentLang].copied;
+        setTimeout(() => { btn.textContent = I18N[currentLang].copy; }, 1600);
+      });
+    }
+    function renderCode() {
+      document.getElementById('codeDisplay').textContent = getCodeSnippets()[currentTab];
+    }
+    function showTab(tab, btn) {
+      currentTab = tab;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      renderCode();
+    }
+    function copyCode() {
+      const text = document.getElementById('codeDisplay').textContent;
+      navigator.clipboard?.writeText(text).then(() => {
+        const btn = document.getElementById('copyBtn');
+        btn.textContent = I18N[currentLang].copied;
+        setTimeout(() => { btn.textContent = I18N[currentLang].copy; }, 1600);
+      });
+    }
+
+    function renderReleases() {
+      const t = I18N[currentLang];
+      const latestMount = document.getElementById('releaseLatestMount');
+      const histMount = document.getElementById('releaseHistoryMount');
+      const heroBtn = document.getElementById('heroDownloadBtn');
+
+      if (!loadedReleases.length) {
+        latestMount.innerHTML = '';
+        histMount.innerHTML = '';
+        return;
+      }
+
+      const latest = loadedReleases[0];
+      const macTar = latest.assets?.find(a => a.name.endsWith('.tar.gz'));
+      const macSha = latest.assets?.find(a => a.name.endsWith('.sha256'));
+      const cleanSummary = (latest.body || '')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/^#+\s*/gm, '')
+        .replace(/\*\*/g, '')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .slice(0, 8)
+        .join('\n');
+
+      const heroTag = document.getElementById('heroInstallTag');
+      if (heroTag) heroTag.textContent = latest.tag_name;
+      if (macTar) {
+        heroBtn.href = macTar.browser_download_url;
+        heroBtn.textContent = `${t.dlMac} (${latest.tag_name})`;
+      }
+
+      latestMount.innerHTML = `
+        <div class="release-latest">
+          <div class="release-top">
+            <div class="release-tag-row">
+              <span class="badge-latest">${escapeHtml(t.latestBadge)}</span>
+              <span class="release-ver">${escapeHtml(latest.tag_name)}</span>
+              <span class="release-date">${escapeHtml(formatDate(latest.published_at))}</span>
+            </div>
+            <a class="btn btn-secondary btn-sm" href="${escapeHtml(latest.html_url)}" target="_blank" rel="noopener">${escapeHtml(t.viewNotes)} ↗</a>
+          </div>
+          <div class="release-summary">${escapeHtml(cleanSummary)}</div>
+          <div class="asset-row">
+            ${macTar ? `<a class="btn btn-primary" href="${escapeHtml(macTar.browser_download_url)}">${escapeHtml(t.dlMac)} · ${escapeHtml(formatBytes(macTar.size))}</a>` : ''}
+            ${macSha ? `<a class="btn btn-secondary" href="${escapeHtml(macSha.browser_download_url)}">${escapeHtml(t.dlSha)}</a>` : ''}
+          </div>
+          <div class="code-box">curl -fsSL https://tyrchen.github.io/acemusic-rs/install.sh | sh</div>
+        </div>
+      `;
+
+      const older = loadedReleases.slice(1);
+      histMount.innerHTML = older.map(rel => {
+        const tar = rel.assets?.find(a => a.name.endsWith('.tar.gz'));
+        const sha = rel.assets?.find(a => a.name.endsWith('.sha256'));
+        return `
+          <div class="release-item">
+            <div class="release-tag-row">
+              <strong>${escapeHtml(rel.tag_name)}</strong>
+              <span class="release-date">${escapeHtml(formatDate(rel.published_at))}</span>
+              <span class="release-date">${escapeHtml(rel.name || '')}</span>
+            </div>
+            <div class="asset-row" style="margin-bottom:0;">
+              ${tar ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(tar.browser_download_url)}">${escapeHtml(t.dlMac)} (${escapeHtml(formatBytes(tar.size))})</a>` : ''}
+              ${sha ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(sha.browser_download_url)}">SHA-256</a>` : ''}
+              <a class="btn btn-secondary btn-sm" href="${escapeHtml(rel.html_url)}" target="_blank" rel="noopener">${escapeHtml(t.viewNotes)}</a>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function setLang(lang) {
+      currentLang = lang;
+      localStorage.setItem('acemusic_pages_lang', lang);
+      document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+      document.getElementById('btnEn').classList.toggle('active', lang === 'en');
+      document.getElementById('btnZh').classList.toggle('active', lang === 'zh');
+
+      const dict = I18N[lang];
+      document.querySelectorAll('[data-i18n]').forEach(el => {
+        const key = el.getAttribute('data-i18n');
+        if (dict[key]) el.textContent = dict[key];
+      });
+      renderCode();
+      renderReleases();
+    }
+
+    async function loadReleases() {
+      const statusEl = document.getElementById('releaseStatus');
+      try {
+        const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=10`, {
+          headers: { 'Accept': 'application/vnd.github+json' }
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (Array.isArray(data) && data.length > 0) {
+          loadedReleases = data;
+          renderReleases();
+          renderCode();
+          statusEl.textContent = I18N[currentLang].relLive;
+          return;
+        }
+        throw new Error('empty releases');
+      } catch (_) {
+        try {
+          const fallback = await fetch('./releases.json');
+          loadedReleases = await fallback.json();
+        } catch (_) {
+          loadedReleases = [];
+        }
+        renderReleases();
+        renderCode();
+        statusEl.textContent = I18N[currentLang].relFallback;
+      }
+    }
+
+    const saved = localStorage.getItem('acemusic_pages_lang');
+    const initialLang = saved || ((navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en');
+    setLang(initialLang);
+    loadReleases();
+  </script>
+</body>
+</html>
