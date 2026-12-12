@@ -18,7 +18,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 documentation = "https://docs.rs/"
-repository = "https://github.com/tyrchen/ace-music-rs"
+repository = "https://github.com/tyrchen/acemusic-rs"
 readme = "README.md"
 
 [workspace.dependencies]
