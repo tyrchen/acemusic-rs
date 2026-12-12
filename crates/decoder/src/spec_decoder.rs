@@ -278,6 +278,27 @@ pub struct StereoPcm {
     pub right: Vec<f32>,
 }
 
+/// Fine-grained progress snapshot emitted during [`SpecDecoder::decode_latents_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderProgress {
+    /// 1-based active chunk index (`1..=total_chunks`).
+    pub chunk_index: usize,
+    /// Total overlapping decoder chunks for this window.
+    pub total_chunks: usize,
+    /// Current stereo stream label (`"pre"`, `"L"`, or `"R"`).
+    pub channel: &'static str,
+    /// 1-based completed stage within the current chunk (`1..=total_stages`).
+    pub stage: usize,
+    /// Total stages per chunk (`1 + 2 * (stream_blocks + 1)`).
+    pub total_stages: usize,
+    /// Cumulative completed stage units across all chunks (`1..=total_units`).
+    pub completed_units: usize,
+    /// Total stage units across all chunks.
+    pub total_units: usize,
+    /// Estimated latent frames decoded so far within this `decode_latents` call.
+    pub decoded_frames: usize,
+}
+
 /// Resident EAR-VAE2 2D `SpecDecoder` running on native Apple Metal 3/4.
 #[derive(Debug)]
 pub struct SpecDecoder {
@@ -496,6 +517,24 @@ impl SpecDecoder {
         latents_f32: &[f32],
         total_frames: usize,
     ) -> DecoderResult<StereoPcm> {
+        self.decode_latents_with_progress(latents_f32, total_frames, |_| Ok(()))
+    }
+
+    /// Decodes a latent sequence like [`Self::decode_latents`] while invoking `on_progress` after
+    /// each chunk pre-split, each stereo `decoder_stream` block, and each channel iSTFT.
+    /// Returning an error from `on_progress` aborts decoding promptly (cooperative cancellation).
+    ///
+    /// # Errors
+    /// Returns [`DecoderError`] on shape mismatch, callback cancellation, or Metal/iSTFT failure.
+    pub fn decode_latents_with_progress<F>(
+        &self,
+        latents_f32: &[f32],
+        total_frames: usize,
+        mut on_progress: F,
+    ) -> DecoderResult<StereoPcm>
+    where
+        F: FnMut(DecoderProgress) -> DecoderResult<()>,
+    {
         let in_ch = self.bottleneck.in_channels;
         if latents_f32.len() != total_frames.saturating_mul(in_ch) {
             return Err(DecoderError::Shape(format!(
@@ -511,24 +550,39 @@ impl SpecDecoder {
         }
 
         let chunks = compute_decoder_chunks(total_frames, self.chunk_frames, self.chunk_overlap)?;
+        let total_chunks = chunks.len();
+        let stages_per_chunk = 1 + 2 * (self.stream.len() + 1);
+        let total_units = total_chunks.saturating_mul(stages_per_chunk).max(1);
         let time_scale: usize = self.stream.iter().map(|b| b.spec.stride_t).product();
         let samples_per_frame = time_scale * self.istft.hop_size();
         tracing::trace!(
             total_frames,
-            num_chunks = chunks.len(),
+            num_chunks = total_chunks,
             samples_per_frame,
             "decoding latents through EAR-VAE2 Metal SpecDecoder"
         );
         let mut out_left = Vec::with_capacity(total_frames * samples_per_frame);
         let mut out_right = Vec::with_capacity(total_frames * samples_per_frame);
+        let mut emitted_frames = 0usize;
 
-        for chunk in chunks {
+        for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
             let chunk_len = chunk.end - chunk.start;
+            let chunk_keep_frames = chunk.keep_local_end.saturating_sub(chunk.keep_local_start);
             let Some(chunk_latents) = latents_f32.get(chunk.start * in_ch..chunk.end * in_ch)
             else {
                 return Err(DecoderError::Shape("chunk slice out of bounds".to_owned()));
             };
-            let decoded = self.decode_single_chunk(chunk_latents, chunk_len)?;
+            let decoded = self.decode_single_chunk(
+                chunk_latents,
+                chunk_len,
+                chunk_idx + 1,
+                total_chunks,
+                stages_per_chunk,
+                total_units,
+                emitted_frames,
+                chunk_keep_frames,
+                &mut on_progress,
+            )?;
             let s0 = chunk.keep_local_start * samples_per_frame;
             let s1 = chunk.keep_local_end * samples_per_frame;
             if let (Some(l_slice), Some(r_slice)) =
@@ -537,6 +591,7 @@ impl SpecDecoder {
                 out_left.extend_from_slice(l_slice);
                 out_right.extend_from_slice(r_slice);
             }
+            emitted_frames = emitted_frames.saturating_add(chunk_keep_frames);
         }
         Ok(StereoPcm {
             left: out_left,
@@ -544,8 +599,22 @@ impl SpecDecoder {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn decode_single_chunk(&self, latents: &[f32], frames: usize) -> DecoderResult<StereoPcm> {
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn decode_single_chunk<F>(
+        &self,
+        latents: &[f32],
+        frames: usize,
+        chunk_index: usize,
+        total_chunks: usize,
+        stages_per_chunk: usize,
+        total_units: usize,
+        emitted_frames_before: usize,
+        chunk_keep_frames: usize,
+        on_progress: &mut F,
+    ) -> DecoderResult<StereoPcm>
+    where
+        F: FnMut(DecoderProgress) -> DecoderResult<()>,
+    {
         let in_ch = self.bottleneck.in_channels;
         let exp_ch = self.bottleneck.out_channels;
         let init_freq = self.pre_split.spec.in_freq;
@@ -653,6 +722,24 @@ impl SpecDecoder {
             batch.commit_and_wait()?;
         }
 
+        let chunk_base_units = (chunk_index - 1).saturating_mul(stages_per_chunk);
+        let report_stage = |stage: usize, channel: &'static str, cb: &mut F| -> DecoderResult<()> {
+            let est_chunk_frames =
+                chunk_keep_frames.saturating_mul(stage) / stages_per_chunk.max(1);
+            cb(DecoderProgress {
+                chunk_index,
+                total_chunks,
+                channel,
+                stage,
+                total_stages: stages_per_chunk,
+                completed_units: chunk_base_units.saturating_add(stage),
+                total_units,
+                decoded_frames: emitted_frames_before.saturating_add(est_chunk_frames),
+            })
+        };
+
+        report_stage(1, "pre", on_progress)?;
+
         // Split pre_split output [frames, init_freq, 2*split_ch] into L and R [frames, init_freq,
         // split_ch].
         let pre_host = pre_out.read_vec::<f16>(0, pre_out_elems)?;
@@ -666,27 +753,51 @@ impl SpecDecoder {
             }
         }
 
-        let left_pcm = self.decode_one_stereo_channel(&left_in, frames, init_freq, split_ch)?;
-        let right_pcm = self.decode_one_stereo_channel(&right_in, frames, init_freq, split_ch)?;
+        let per_ch_stages = self.stream.len() + 1;
+        let left_pcm = self.decode_one_stereo_channel(
+            &left_in,
+            frames,
+            init_freq,
+            split_ch,
+            "L",
+            1,
+            &mut |stage, ch| report_stage(stage, ch, on_progress),
+        )?;
+        let right_pcm = self.decode_one_stereo_channel(
+            &right_in,
+            frames,
+            init_freq,
+            split_ch,
+            "R",
+            1 + per_ch_stages,
+            &mut |stage, ch| report_stage(stage, ch, on_progress),
+        )?;
         Ok(StereoPcm {
             left: left_pcm,
             right: right_pcm,
         })
     }
 
-    fn decode_one_stereo_channel(
+    #[allow(clippy::too_many_arguments)]
+    fn decode_one_stereo_channel<F>(
         &self,
         channel_in: &[f16],
         init_t: usize,
         init_f: usize,
         init_c: usize,
-    ) -> DecoderResult<Vec<f32>> {
+        channel_label: &'static str,
+        stage_offset: usize,
+        on_stage: &mut F,
+    ) -> DecoderResult<Vec<f32>>
+    where
+        F: FnMut(usize, &'static str) -> DecoderResult<()>,
+    {
         let mut cur_t = init_t;
         let mut cur_f = init_f;
         let mut cur_buf = self.ctx.buffer_from_slice(channel_in)?;
         let _ = init_c;
 
-        for blk in &self.stream {
+        for (blk_idx, blk) in self.stream.iter().enumerate() {
             let next_t = cur_t * blk.spec.stride_t;
             let next_f = cur_f * blk.spec.stride_f;
             let out_elems = next_t * next_f * blk.spec.c_out;
@@ -709,6 +820,7 @@ impl SpecDecoder {
             cur_buf = next_buf;
             cur_t = next_t;
             cur_f = next_f;
+            on_stage(stage_offset + blk_idx + 1, channel_label)?;
         }
 
         // Final output_conv (C -> 2, k x k, pad = k/2) -> FP32 spectrum -> centered iSTFT
@@ -750,7 +862,9 @@ impl SpecDecoder {
         batch.commit_and_wait()?;
 
         let spec_host = spec_f32.read_vec::<f32>(0, spec_elems)?;
-        self.istft.inverse(&spec_host, cur_t, cur_f)
+        let pcm = self.istft.inverse(&spec_host, cur_t, cur_f)?;
+        on_stage(stage_offset + self.stream.len() + 1, channel_label)?;
+        Ok(pcm)
     }
 
     fn encode_decoder_block(

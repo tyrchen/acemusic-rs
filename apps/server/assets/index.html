@@ -564,8 +564,8 @@
         <div class="stage-pills">
           <div id="pillPlan" class="stage-pill"><span>1</span><span data-i18n="stagePlan">编曲计划</span></div>
           <div id="pillLm" class="stage-pill"><span>2</span><span data-i18n="stageLm">声学序列</span></div>
-          <div id="pillDit" class="stage-pill"><span>3</span><span data-i18n="stageDit">DiT 扩散</span></div>
-          <div id="pillVae" class="stage-pill"><span>4</span><span data-i18n="stageVae">母带解码</span></div>
+          <div id="pillRender" class="stage-pill"><span>3</span><span data-i18n="stageRender">音频渲染</span></div>
+          <div id="pillMaster" class="stage-pill"><span>4</span><span data-i18n="stageMaster">母带封装</span></div>
         </div>
 
         <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
@@ -654,7 +654,7 @@ const I18N = {
     durationLabel: "时长", advTitle: "高级设置", advAuto: "自动",
     bpmLabel: "速度 BPM（留空自动）", modeLabel: "调度模式", seedLabel: "随机种子 (Seed)", abcToggle: "ABC 乐谱中间层",
     composeBtn: "开始创作", cancelBtn: "取消生成",
-    stageTitle: "实时生成状态", stagePlan: "编曲计划", stageLm: "声学序列", stageDit: "DiT 扩散", stageVae: "母带解码",
+    stageTitle: "实时生成状态", stagePlan: "编曲计划", stageLm: "声学序列", stageRender: "音频渲染", stageMaster: "母带封装",
     idleHint: "选一个风格或写下描述，点击「开始创作」。",
     mSubLabel: "当前子步", mTokensLabel: "声学 Token", mFramesLabel: "已解码帧", mElapsedLabel: "已耗时",
     playerTitle: "试听与导出", playLabel: "▶ 播放", pauseLabel: "❚❚ 暂停",
@@ -680,7 +680,7 @@ const I18N = {
     durationLabel: "Duration", advTitle: "Advanced Settings", advAuto: "Auto",
     bpmLabel: "Tempo BPM (Optional)", modeLabel: "Schedule Mode", seedLabel: "Seed", abcToggle: "ABC Score Stage",
     composeBtn: "Compose", cancelBtn: "Cancel",
-    stageTitle: "Live Progress", stagePlan: "Plan", stageLm: "Acoustic LM", stageDit: "DiT Diffusion", stageVae: "Master Decode",
+    stageTitle: "Live Progress", stagePlan: "Plan", stageLm: "Acoustic LM", stageRender: "Audio Render", stageMaster: "Mastering",
     idleHint: "Pick a preset or describe your music, then click Compose.",
     mSubLabel: "Sub-step", mTokensLabel: "Tokens", mFramesLabel: "Decoded", mElapsedLabel: "Elapsed",
     playerTitle: "Listen & Export", playLabel: "▶ Play", pauseLabel: "❚❚ Pause",
@@ -711,6 +711,7 @@ let activeEventSource = null;
 let currentWavUrl = null;
 let wavePeaks = null;
 let runStartedAt = 0;
+let lastProgressPct = 0;
 let elapsedTimer = null;
 
 const $ = (id) => document.getElementById(id);
@@ -877,10 +878,9 @@ function applyPreset(id) {
   if (!p) return;
   selectedPresetId = p.id;
   $("captionInput").value = p.caption;
-  // Leave BPM as auto unless user explicitly customizes it in Advanced Settings.
+  // Leave BPM as auto and keep instrumental default unless user explicitly opens lyrics.
   $("bpmInput").value = "";
   setDuration(p.defaultDurationSecs);
-  setVocalMode(!p.instrumental);
   $("saveTitleInput").value = lang === "zh" ? p.labelZh : p.label;
   renderPresets();
   updateCliPreview();
@@ -889,12 +889,18 @@ function applyPreset(id) {
 function startElapsedClock() {
   stopElapsedClock();
   runStartedAt = Date.now();
+  lastProgressPct = 0;
   $("mElapsed").textContent = "0:00";
   $("livePulse").classList.remove("hidden");
   $("progressFill").classList.add("running");
   elapsedTimer = setInterval(() => {
     const secs = (Date.now() - runStartedAt) / 1000;
-    $("mElapsed").textContent = fmtTime(secs);
+    let label = fmtTime(secs);
+    if (lastProgressPct >= 12 && lastProgressPct < 99 && secs >= 3) {
+      const estRem = Math.max(1, Math.round((secs / lastProgressPct) * (100 - lastProgressPct)));
+      label += lang === "zh" ? ` · 剩 ~${fmtTime(estRem)}` : ` · ~${fmtTime(estRem)} left`;
+    }
+    $("mElapsed").textContent = label;
   }, 250);
 }
 
@@ -908,7 +914,7 @@ function stopElapsedClock(finalMs) {
 }
 
 function setStagePills(activeStage) {
-  const order = ["pillPlan", "pillLm", "pillDit", "pillVae"];
+  const order = ["pillPlan", "pillLm", "pillRender", "pillMaster"];
   const idx = order.indexOf(activeStage);
   order.forEach((id, i) => {
     const el = $(id);
@@ -920,7 +926,8 @@ function setStagePills(activeStage) {
 }
 
 function setProgress(pct) {
-  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  const clamped = Math.max(lastProgressPct, Math.min(100, Math.round(Number(pct) || 0)));
+  lastProgressPct = clamped;
   $("progressFill").style.width = `${clamped}%`;
   $("stagePct").textContent = `${clamped}%`;
 }
@@ -1039,15 +1046,21 @@ function subscribeSession(sessionId) {
           ? `正在生成 25Hz 声学序列（${gen} / ${tgt} tokens）`
           : `Generating 25 Hz acoustic tokens (${gen} / ${tgt})`;
       } else if (phase === "dit") {
-        setStagePills("pillDit");
-        $("mPhase").textContent = detail.replace("DiT ", "") || "DiT";
-        $("stageMessage").textContent = detail || t("msgDit");
+        setStagePills("pillRender");
+        $("mPhase").textContent = detail || "DiT";
+        $("stageMessage").textContent = lang === "zh"
+          ? `音频渲染 · DiT 扩散去噪（${detail}）`
+          : `Audio render · DiT diffusion (${detail})`;
       } else if (phase === "vae") {
-        setStagePills("pillVae");
-        $("mPhase").textContent = detail.replace("EAR-VAE2 ", "") || "VAE2";
-        $("stageMessage").textContent = detail || t("msgVae");
+        setStagePills("pillRender");
+        $("mPhase").textContent = detail || "VAE2";
+        const decSecs = (dec / 25).toFixed(1);
+        const totSecs = tgt > 0 ? (tgt / 25).toFixed(0) : "";
+        $("stageMessage").textContent = lang === "zh"
+          ? `音频渲染 · EAR-VAE2 波形解码（${detail}${totSecs ? ` · ${decSecs}s/${totSecs}s` : ""}）`
+          : `Audio render · EAR-VAE2 decode (${detail}${totSecs ? ` · ${decSecs}s/${totSecs}s` : ""})`;
       } else if (phase === "mastering") {
-        setStagePills("pillVae");
+        setStagePills("pillMaster");
         $("mPhase").textContent = "Mastering";
         $("stageMessage").textContent = t("msgMastering");
       }

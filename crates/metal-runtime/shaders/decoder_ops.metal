@@ -50,8 +50,20 @@ kernel void conv1d_k1_f32(
     device const float* x_row = x + (ulong)t * (ulong)c_in;
     device const float* w_row = weight + (ulong)co * (ulong)c_in;
     float acc = (has_bias != 0u) ? bias[co] : 0.0f;
-    for (uint ci = 0u; ci < c_in; ++ci) {
-        acc = fma(x_row[ci], w_row[ci], acc);
+    uint ci = 0u;
+    if ((c_in & 3u) == 0u) {
+        float4 acc4 = float4(0.0f);
+        device const float4* x4 = reinterpret_cast<device const float4*>(x_row);
+        device const float4* w4 = reinterpret_cast<device const float4*>(w_row);
+        uint vec_n = c_in >> 2u;
+        for (uint v = 0u; v < vec_n; ++v) {
+            acc4 = fma(x4[v], w4[v], acc4);
+        }
+        acc += (acc4.x + acc4.y) + (acc4.z + acc4.w);
+    } else {
+        for (; ci < c_in; ++ci) {
+            acc = fma(x_row[ci], w_row[ci], acc);
+        }
     }
     out[(ulong)t * (ulong)c_out + (ulong)co] = acc;
 }
@@ -165,6 +177,9 @@ kernel void conv2d_direct_f16(
 
     float acc = (has_bias != 0u) ? bias[co] : 0.0f;
     ulong w_co_base = (ulong)co * (ulong)k_t * (ulong)k_f * (ulong)c_in;
+    bool vec4_ok = ((c_in & 3u) == 0u);
+    uint vec_n = c_in >> 2u;
+    float4 acc4 = float4(0.0f);
 
     for (uint kt = 0u; kt < k_t; ++kt) {
         int it = int(ot) + int(kt) - int(pad_t);
@@ -175,10 +190,21 @@ kernel void conv2d_direct_f16(
 
             ulong x_base = ((ulong)uint(it) * (ulong)freq_bins + (ulong)uint(if_idx)) * (ulong)c_in;
             ulong w_base = w_co_base + ((ulong)kt * (ulong)k_f + (ulong)kf) * (ulong)c_in;
-            for (uint ci = 0u; ci < c_in; ++ci) {
-                acc = fma(float(x[x_base + ci]), float(weight[w_base + ci]), acc);
+            if (vec4_ok) {
+                device const half4* x4 = reinterpret_cast<device const half4*>(x + x_base);
+                device const half4* w4 = reinterpret_cast<device const half4*>(weight + w_base);
+                for (uint v = 0u; v < vec_n; ++v) {
+                    acc4 = fma(float4(x4[v]), float4(w4[v]), acc4);
+                }
+            } else {
+                for (uint ci = 0u; ci < c_in; ++ci) {
+                    acc = fma(float(x[x_base + ci]), float(weight[w_base + ci]), acc);
+                }
             }
         }
+    }
+    if (vec4_ok) {
+        acc += (acc4.x + acc4.y) + (acc4.z + acc4.w);
     }
 
     ulong o_idx = ((ulong)ot * (ulong)freq_bins + (ulong)of) * (ulong)c_out + (ulong)co;
@@ -222,6 +248,9 @@ kernel void conv_transpose2d_phase_f16(
 
     float acc = (has_bias != 0u) ? bias[co] : 0.0f;
     ulong w_co_base = (ulong)co * (ulong)k_t * (ulong)k_f * (ulong)c_in;
+    bool vec4_ok = ((c_in & 3u) == 0u);
+    uint vec_n = c_in >> 2u;
+    float4 acc4 = float4(0.0f);
 
     // Exact phase taps: `ot + pad_t = it * stride_t + kt` => `kt ≡ (ot + pad_t) mod stride_t`.
     uint pt = (ot + pad_t) % stride_t;
@@ -241,10 +270,21 @@ kernel void conv_transpose2d_phase_f16(
 
             ulong x_base = ((ulong)it * (ulong)in_f + (ulong)if_idx) * (ulong)c_in;
             ulong w_base = w_co_base + ((ulong)kt * (ulong)k_f + (ulong)kf) * (ulong)c_in;
-            for (uint ci = 0u; ci < c_in; ++ci) {
-                acc = fma(float(x[x_base + ci]), float(weight[w_base + ci]), acc);
+            if (vec4_ok) {
+                device const half4* x4 = reinterpret_cast<device const half4*>(x + x_base);
+                device const half4* w4 = reinterpret_cast<device const half4*>(weight + w_base);
+                for (uint v = 0u; v < vec_n; ++v) {
+                    acc4 = fma(float4(x4[v]), float4(w4[v]), acc4);
+                }
+            } else {
+                for (uint ci = 0u; ci < c_in; ++ci) {
+                    acc = fma(float(x[x_base + ci]), float(weight[w_base + ci]), acc);
+                }
             }
         }
+    }
+    if (vec4_ok) {
+        acc += (acc4.x + acc4.y) + (acc4.z + acc4.w);
     }
 
     if (has_shortcut != 0u) {

@@ -13,6 +13,6 @@ pub use mastering::{
     soft_clip_channel_4x, write_wav_24bit_stereo,
 };
 pub use spec_decoder::{
-    Bottleneck1dWeights, DecoderBlockSpec, DecoderBlockWeights, DecoderChunk,
+    Bottleneck1dWeights, DecoderBlockSpec, DecoderBlockWeights, DecoderChunk, DecoderProgress,
     EAR_VAE2_STREAM_SPECS, SpecDecoder, StereoPcm, compute_decoder_chunks,
 };
