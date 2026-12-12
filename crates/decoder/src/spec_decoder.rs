@@ -1,0 +1,872 @@
+//! EAR-VAE2 2D `SpecDecoder` on native Apple Metal 3/4 (`clade:DES-438`, `clade:RES-186` §5).
+//!
+//! Architecture:
+//! 1. `bottleneck_block` (FP32 1D residual `128 -> 2048`) -> reshape `[T, F=8, C=256]`
+//! 2. `pre_split_block` (`256 -> 512`, `stride=(1,1)`, `F=8`) -> stereo split `L, R: [T, 8, 256]`
+//! 3. Shared 7-stage `decoder_stream[0..7]` executed sequentially per stereo channel to halve peak
+//!    unified memory (`F: 8 -> 16 -> 32 -> 64 -> 128 -> 512 -> 1024 -> 2048`, `T -> 4T`)
+//! 4. `output_conv` (`32 -> 2`, `7x7`, `pad=3`) -> FP32 centered 4096-pt iSTFT (`hop=480`).
+
+use std::sync::Arc;
+
+use ace_music_metal_runtime::{
+    MetalBuffer, MetalContext, MetalResidencySet, ScratchArena,
+    decoder_ops::{
+        Conv2dParams, ConvTranspose2dParams, encode_add_f32, encode_conv_transpose2d_phase_f16,
+        encode_conv1d_k1_f32, encode_conv2d_direct_f16, encode_f16_to_f32, encode_f32_to_f16,
+        encode_snake_beta_1d_f32, encode_snake_beta_2d_f16,
+    },
+};
+use half::f16;
+
+use crate::{
+    error::{DecoderError, DecoderResult},
+    istft::CenteredIstft,
+};
+
+/// Single chunk slice descriptor produced by [`compute_decoder_chunks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderChunk {
+    /// Inclusive latent start frame fed to the 2D decoder.
+    pub start: usize,
+    /// Exclusive latent end frame fed to the 2D decoder.
+    pub end: usize,
+    /// Local frame offset inside `[start..end)` where emitted audio begins.
+    pub keep_local_start: usize,
+    /// Local frame offset inside `[start..end)` where emitted audio ends.
+    pub keep_local_end: usize,
+}
+
+/// Computes exact overlapping chunk boundaries matching upstream
+/// `acemusic/backend/pytorch/audio_decoder.py:111-137` (`chunk_frames=128, overlap=32, hop=96`).
+///
+/// # Errors
+/// Returns [`DecoderError::Shape`] if `chunk_frames == 0` or `overlap >= chunk_frames`.
+pub fn compute_decoder_chunks(
+    total_frames: usize,
+    chunk_frames: usize,
+    chunk_overlap: usize,
+) -> DecoderResult<Vec<DecoderChunk>> {
+    if chunk_frames == 0 || chunk_overlap >= chunk_frames {
+        return Err(DecoderError::Shape(format!(
+            "invalid chunk config: chunk_frames={chunk_frames}, chunk_overlap={chunk_overlap}"
+        )));
+    }
+    if total_frames == 0 {
+        return Ok(Vec::new());
+    }
+    if total_frames <= chunk_frames {
+        return Ok(vec![DecoderChunk {
+            start: 0,
+            end: total_frames,
+            keep_local_start: 0,
+            keep_local_end: total_frames,
+        }]);
+    }
+
+    let hop = chunk_frames - chunk_overlap;
+    let margin = chunk_overlap / 2;
+    let mut chunks = Vec::new();
+    let mut emitted = 0usize;
+    let mut start = 0usize;
+
+    loop {
+        let end = (start + chunk_frames).min(total_frames);
+        let is_final = end == total_frames;
+        let keep_global_end = if is_final {
+            total_frames
+        } else {
+            end.saturating_sub(margin)
+        };
+        chunks.push(DecoderChunk {
+            start,
+            end,
+            keep_local_start: emitted.saturating_sub(start),
+            keep_local_end: keep_global_end.saturating_sub(start),
+        });
+        emitted = keep_global_end;
+        if is_final {
+            break;
+        }
+        let next_start = start + hop;
+        start = if next_start + chunk_frames >= total_frames {
+            total_frames.saturating_sub(chunk_frames)
+        } else {
+            next_start
+        };
+    }
+    Ok(chunks)
+}
+
+/// Geometry descriptor for one 2D residual upsampling block (`DecoderBlock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecoderBlockSpec {
+    /// Input channels.
+    pub c_in: usize,
+    /// Output channels.
+    pub c_out: usize,
+    /// Input frequency bins.
+    pub in_freq: usize,
+    /// Time stride (`1` or `2`).
+    pub stride_t: usize,
+    /// Frequency stride (`1`, `2`, or `4`).
+    pub stride_f: usize,
+    /// Transposed conv kernel height (time).
+    pub k_t: usize,
+    /// Transposed conv kernel width (frequency).
+    pub k_f: usize,
+    /// Transposed conv time padding.
+    pub pad_t: usize,
+    /// Transposed conv frequency padding.
+    pub pad_f: usize,
+}
+
+/// Upstream 7-stage `decoder_stream[0..7]` geometry (`clade:RES-186` §5.1).
+pub const EAR_VAE2_STREAM_SPECS: [DecoderBlockSpec; 7] = [
+    DecoderBlockSpec {
+        c_in: 256,
+        c_out: 256,
+        in_freq: 8,
+        stride_t: 2,
+        stride_f: 2,
+        k_t: 4,
+        k_f: 4,
+        pad_t: 1,
+        pad_f: 1,
+    },
+    DecoderBlockSpec {
+        c_in: 256,
+        c_out: 128,
+        in_freq: 16,
+        stride_t: 2,
+        stride_f: 2,
+        k_t: 4,
+        k_f: 4,
+        pad_t: 1,
+        pad_f: 1,
+    },
+    DecoderBlockSpec {
+        c_in: 128,
+        c_out: 128,
+        in_freq: 32,
+        stride_t: 1,
+        stride_f: 2,
+        k_t: 3,
+        k_f: 4,
+        pad_t: 1,
+        pad_f: 1,
+    },
+    DecoderBlockSpec {
+        c_in: 128,
+        c_out: 128,
+        in_freq: 64,
+        stride_t: 1,
+        stride_f: 2,
+        k_t: 3,
+        k_f: 4,
+        pad_t: 1,
+        pad_f: 1,
+    },
+    DecoderBlockSpec {
+        c_in: 128,
+        c_out: 64,
+        in_freq: 128,
+        stride_t: 1,
+        stride_f: 4,
+        k_t: 3,
+        k_f: 8,
+        pad_t: 1,
+        pad_f: 2,
+    },
+    DecoderBlockSpec {
+        c_in: 64,
+        c_out: 64,
+        in_freq: 512,
+        stride_t: 1,
+        stride_f: 2,
+        k_t: 3,
+        k_f: 4,
+        pad_t: 1,
+        pad_f: 1,
+    },
+    DecoderBlockSpec {
+        c_in: 64,
+        c_out: 32,
+        in_freq: 1024,
+        stride_t: 1,
+        stride_f: 2,
+        k_t: 3,
+        k_f: 4,
+        pad_t: 1,
+        pad_f: 1,
+    },
+];
+
+/// GPU weights for one 2D residual upsampling block (`pre_split_block` or `decoder_stream.i`).
+#[derive(Debug)]
+pub struct DecoderBlockWeights {
+    /// Block geometry.
+    pub spec: DecoderBlockSpec,
+    /// Per-frequency `SnakeBeta` `alpha[in_freq]` (FP32).
+    pub act_alpha_f32: MetalBuffer,
+    /// Per-frequency `SnakeBeta` `inverse_beta[in_freq]` (FP32).
+    pub act_inv_beta_f32: MetalBuffer,
+    /// `conv1` `[c_out, 3, 3, c_in]` (FP16) + FP32 bias `[c_out]`.
+    pub conv1_weight_f16: MetalBuffer,
+    /// `conv1` FP32 bias `[c_out]`.
+    pub conv1_bias_f32: MetalBuffer,
+    /// `transposed_conv` `[c_out, k_t, k_f, c_out]` (FP16).
+    pub tconv_weight_f16: MetalBuffer,
+    /// `transposed_conv` FP32 bias `[c_out]`.
+    pub tconv_bias_f32: MetalBuffer,
+    /// Shortcut `projection` `1x1` `[c_out, 1, 1, c_in]` (FP16).
+    pub proj_weight_f16: MetalBuffer,
+    /// Shortcut `projection` FP32 bias `[c_out]`.
+    pub proj_bias_f32: MetalBuffer,
+}
+
+impl DecoderBlockWeights {
+    fn add_to_residency(&self, res: &mut MetalResidencySet) {
+        res.add_buffer(&self.act_alpha_f32);
+        res.add_buffer(&self.act_inv_beta_f32);
+        res.add_buffer(&self.conv1_weight_f16);
+        res.add_buffer(&self.conv1_bias_f32);
+        res.add_buffer(&self.tconv_weight_f16);
+        res.add_buffer(&self.tconv_bias_f32);
+        res.add_buffer(&self.proj_weight_f16);
+        res.add_buffer(&self.proj_bias_f32);
+    }
+}
+
+/// GPU weights for the 1D FP32 residual bottleneck (`128 -> 2048`).
+#[derive(Debug)]
+pub struct Bottleneck1dWeights {
+    /// `act.alpha[in_ch]` (FP32).
+    pub act1_alpha: MetalBuffer,
+    /// `act.inverse_beta[in_ch]` (FP32).
+    pub act1_inv_beta: MetalBuffer,
+    /// `conv1.weight[out_ch, in_ch]` (FP32).
+    pub conv1_weight: MetalBuffer,
+    /// `conv1.bias[out_ch]` (FP32).
+    pub conv1_bias: MetalBuffer,
+    /// `act2.alpha[out_ch]` (FP32).
+    pub act2_alpha: MetalBuffer,
+    /// `act2.inverse_beta[out_ch]` (FP32).
+    pub act2_inv_beta: MetalBuffer,
+    /// `conv2.weight[out_ch, out_ch]` (FP32).
+    pub conv2_weight: MetalBuffer,
+    /// `conv2.bias[out_ch]` (FP32).
+    pub conv2_bias: MetalBuffer,
+    /// `shortcut.weight[out_ch, in_ch]` (FP32).
+    pub shortcut_weight: MetalBuffer,
+    /// `shortcut.bias[out_ch]` (FP32).
+    pub shortcut_bias: MetalBuffer,
+    /// Input latent channels (`128`).
+    pub in_channels: usize,
+    /// Expanded channels (`2048` = `8 * 256`).
+    pub out_channels: usize,
+}
+
+/// Decoded stereo 48 kHz FP32 audio buffers.
+#[derive(Debug, Clone)]
+pub struct StereoPcm {
+    /// Left channel FP32 samples.
+    pub left: Vec<f32>,
+    /// Right channel FP32 samples.
+    pub right: Vec<f32>,
+}
+
+/// Resident EAR-VAE2 2D `SpecDecoder` running on native Apple Metal 3/4.
+#[derive(Debug)]
+pub struct SpecDecoder {
+    ctx: Arc<MetalContext>,
+    bottleneck: Bottleneck1dWeights,
+    pre_split: DecoderBlockWeights,
+    stream: Vec<DecoderBlockWeights>,
+    output_conv_weight_f16: MetalBuffer,
+    output_conv_bias_f32: MetalBuffer,
+    output_kernel: usize,
+    istft: CenteredIstft,
+    chunk_frames: usize,
+    chunk_overlap: usize,
+    _residency: MetalResidencySet,
+}
+
+impl SpecDecoder {
+    /// Builds a resident [`SpecDecoder`] from loaded GPU weights and pins them into a
+    /// [`MetalResidencySet`].
+    ///
+    /// # Errors
+    /// Returns [`DecoderError`] if iSTFT or residency setup fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        ctx: Arc<MetalContext>,
+        bottleneck: Bottleneck1dWeights,
+        pre_split: DecoderBlockWeights,
+        stream: Vec<DecoderBlockWeights>,
+        output_conv_weight_f16: MetalBuffer,
+        output_conv_bias_f32: MetalBuffer,
+        output_kernel: usize,
+        fft_size: usize,
+        hop_size: usize,
+        chunk_frames: usize,
+        chunk_overlap: usize,
+    ) -> DecoderResult<Self> {
+        let istft = CenteredIstft::new(fft_size, hop_size)?;
+        let mut residency = ctx.new_residency_set(128)?;
+        residency.add_buffer(&bottleneck.act1_alpha);
+        residency.add_buffer(&bottleneck.act1_inv_beta);
+        residency.add_buffer(&bottleneck.conv1_weight);
+        residency.add_buffer(&bottleneck.conv1_bias);
+        residency.add_buffer(&bottleneck.act2_alpha);
+        residency.add_buffer(&bottleneck.act2_inv_beta);
+        residency.add_buffer(&bottleneck.conv2_weight);
+        residency.add_buffer(&bottleneck.conv2_bias);
+        residency.add_buffer(&bottleneck.shortcut_weight);
+        residency.add_buffer(&bottleneck.shortcut_bias);
+        pre_split.add_to_residency(&mut residency);
+        for blk in &stream {
+            blk.add_to_residency(&mut residency);
+        }
+        residency.add_buffer(&output_conv_weight_f16);
+        residency.add_buffer(&output_conv_bias_f32);
+        residency.commit_and_request();
+        ctx.attach_residency_set(&residency);
+
+        Ok(Self {
+            ctx,
+            bottleneck,
+            pre_split,
+            stream,
+            output_conv_weight_f16,
+            output_conv_bias_f32,
+            output_kernel,
+            istft,
+            chunk_frames,
+            chunk_overlap,
+            _residency: residency,
+        })
+    }
+
+    /// Decodes a latent sequence `[total_frames, in_channels]` (FP32) into 48 kHz stereo PCM
+    /// using overlapping chunks (`chunk_frames=128, chunk_overlap=32`) to keep peak unified memory
+    /// constant regardless of song length (up to 10 minutes).
+    ///
+    /// # Errors
+    /// Returns [`DecoderError`] on shape mismatch or Metal/iSTFT execution failure.
+    pub fn decode_latents(
+        &self,
+        latents_f32: &[f32],
+        total_frames: usize,
+    ) -> DecoderResult<StereoPcm> {
+        let in_ch = self.bottleneck.in_channels;
+        if latents_f32.len() != total_frames.saturating_mul(in_ch) {
+            return Err(DecoderError::Shape(format!(
+                "latent len {} != {total_frames} * {in_ch}",
+                latents_f32.len()
+            )));
+        }
+        if total_frames == 0 {
+            return Ok(StereoPcm {
+                left: Vec::new(),
+                right: Vec::new(),
+            });
+        }
+
+        let chunks = compute_decoder_chunks(total_frames, self.chunk_frames, self.chunk_overlap)?;
+        let time_scale: usize = self.stream.iter().map(|b| b.spec.stride_t).product();
+        let samples_per_frame = time_scale * self.istft.hop_size();
+        tracing::trace!(
+            total_frames,
+            num_chunks = chunks.len(),
+            samples_per_frame,
+            "decoding latents through EAR-VAE2 Metal SpecDecoder"
+        );
+        let mut out_left = Vec::with_capacity(total_frames * samples_per_frame);
+        let mut out_right = Vec::with_capacity(total_frames * samples_per_frame);
+
+        for chunk in chunks {
+            let chunk_len = chunk.end - chunk.start;
+            let Some(chunk_latents) = latents_f32.get(chunk.start * in_ch..chunk.end * in_ch)
+            else {
+                return Err(DecoderError::Shape("chunk slice out of bounds".to_owned()));
+            };
+            let decoded = self.decode_single_chunk(chunk_latents, chunk_len)?;
+            let s0 = chunk.keep_local_start * samples_per_frame;
+            let s1 = chunk.keep_local_end * samples_per_frame;
+            if let (Some(l_slice), Some(r_slice)) =
+                (decoded.left.get(s0..s1), decoded.right.get(s0..s1))
+            {
+                out_left.extend_from_slice(l_slice);
+                out_right.extend_from_slice(r_slice);
+            }
+        }
+        Ok(StereoPcm {
+            left: out_left,
+            right: out_right,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn decode_single_chunk(&self, latents: &[f32], frames: usize) -> DecoderResult<StereoPcm> {
+        let in_ch = self.bottleneck.in_channels;
+        let exp_ch = self.bottleneck.out_channels;
+        let init_freq = self.pre_split.spec.in_freq;
+        let split_ch = self.pre_split.spec.c_out / 2;
+
+        // Allocate reusable arena comfortably sized for one chunk's 2D activations.
+        let final_t = frames
+            * self
+                .stream
+                .iter()
+                .map(|b| b.spec.stride_t)
+                .product::<usize>();
+        let final_f = init_freq
+            * self
+                .stream
+                .iter()
+                .map(|b| b.spec.stride_f)
+                .product::<usize>();
+        let arena_bytes = (final_t * final_f * 64 * 4).max(16 * 1024 * 1024);
+        let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
+
+        let lat_buf = self.ctx.buffer_from_slice(latents)?;
+        let bn_act1 = arena.alloc_elems::<f32>(frames * in_ch)?;
+        let bn_h1 = arena.alloc_elems::<f32>(frames * exp_ch)?;
+        let bn_h2 = arena.alloc_elems::<f32>(frames * exp_ch)?;
+        let bn_sc = arena.alloc_elems::<f32>(frames * exp_ch)?;
+        let pre_in_f16 = arena.alloc_elems::<f16>(frames * exp_ch)?;
+
+        // Run 1D bottleneck + pre_split_block in one batch, then split into L & R channels.
+        let pre_out_elems = frames * init_freq * self.pre_split.spec.c_out;
+        let pre_out = self.ctx.alloc_buffer(pre_out_elems * 2)?;
+
+        {
+            let batch = self.ctx.begin_batch()?;
+            encode_snake_beta_1d_f32(
+                &self.ctx,
+                &batch,
+                lat_buf.as_slice(),
+                self.bottleneck.act1_alpha.as_slice(),
+                self.bottleneck.act1_inv_beta.as_slice(),
+                bn_act1,
+                frames,
+                in_ch,
+            )?;
+            batch.memory_barrier();
+            encode_conv1d_k1_f32(
+                &self.ctx,
+                &batch,
+                bn_act1,
+                self.bottleneck.conv1_weight.as_slice(),
+                Some(self.bottleneck.conv1_bias.as_slice()),
+                bn_h1,
+                frames,
+                in_ch,
+                exp_ch,
+            )?;
+            encode_conv1d_k1_f32(
+                &self.ctx,
+                &batch,
+                lat_buf.as_slice(),
+                self.bottleneck.shortcut_weight.as_slice(),
+                Some(self.bottleneck.shortcut_bias.as_slice()),
+                bn_sc,
+                frames,
+                in_ch,
+                exp_ch,
+            )?;
+            batch.memory_barrier();
+            encode_snake_beta_1d_f32(
+                &self.ctx,
+                &batch,
+                bn_h1,
+                self.bottleneck.act2_alpha.as_slice(),
+                self.bottleneck.act2_inv_beta.as_slice(),
+                bn_h1,
+                frames,
+                exp_ch,
+            )?;
+            batch.memory_barrier();
+            encode_conv1d_k1_f32(
+                &self.ctx,
+                &batch,
+                bn_h1,
+                self.bottleneck.conv2_weight.as_slice(),
+                Some(self.bottleneck.conv2_bias.as_slice()),
+                bn_h2,
+                frames,
+                exp_ch,
+                exp_ch,
+            )?;
+            batch.memory_barrier();
+            encode_add_f32(&self.ctx, &batch, bn_h2, bn_sc, bn_h2, frames * exp_ch)?;
+            batch.memory_barrier();
+            encode_f32_to_f16(&self.ctx, &batch, bn_h2, pre_in_f16, frames * exp_ch)?;
+            batch.memory_barrier();
+
+            self.encode_decoder_block(
+                &batch,
+                &arena,
+                &self.pre_split,
+                pre_in_f16,
+                pre_out.as_slice(),
+                frames,
+            )?;
+            batch.commit_and_wait()?;
+        }
+
+        // Split pre_split output [frames, init_freq, 2*split_ch] into L and R [frames, init_freq,
+        // split_ch].
+        let pre_host = pre_out.read_vec::<f16>(0, pre_out_elems)?;
+        let half_elems = frames * init_freq * split_ch;
+        let mut left_in = Vec::with_capacity(half_elems);
+        let mut right_in = Vec::with_capacity(half_elems);
+        for tf_slice in pre_host.chunks_exact(2 * split_ch) {
+            if let (Some(l), Some(r)) = (tf_slice.get(..split_ch), tf_slice.get(split_ch..)) {
+                left_in.extend_from_slice(l);
+                right_in.extend_from_slice(r);
+            }
+        }
+
+        let left_pcm = self.decode_one_stereo_channel(&left_in, frames, init_freq, split_ch)?;
+        let right_pcm = self.decode_one_stereo_channel(&right_in, frames, init_freq, split_ch)?;
+        Ok(StereoPcm {
+            left: left_pcm,
+            right: right_pcm,
+        })
+    }
+
+    fn decode_one_stereo_channel(
+        &self,
+        channel_in: &[f16],
+        init_t: usize,
+        init_f: usize,
+        init_c: usize,
+    ) -> DecoderResult<Vec<f32>> {
+        let mut cur_t = init_t;
+        let mut cur_f = init_f;
+        let mut cur_buf = self.ctx.buffer_from_slice(channel_in)?;
+        let _ = init_c;
+
+        for blk in &self.stream {
+            let next_t = cur_t * blk.spec.stride_t;
+            let next_f = cur_f * blk.spec.stride_f;
+            let out_elems = next_t * next_f * blk.spec.c_out;
+            let next_buf = self.ctx.alloc_buffer(out_elems * 2)?;
+            let arena_need =
+                (cur_t * cur_f * (blk.spec.c_in + blk.spec.c_out * 2) * 2).max(1024 * 1024);
+            let arena = ScratchArena::new(&self.ctx, arena_need)?;
+
+            let batch = self.ctx.begin_batch()?;
+            self.encode_decoder_block(
+                &batch,
+                &arena,
+                blk,
+                cur_buf.as_slice(),
+                next_buf.as_slice(),
+                cur_t,
+            )?;
+            batch.commit_and_wait()?;
+
+            cur_buf = next_buf;
+            cur_t = next_t;
+            cur_f = next_f;
+        }
+
+        // Final output_conv (C -> 2, k x k, pad = k/2) -> FP32 spectrum -> centered iSTFT
+        let spec_elems = cur_t * cur_f * 2;
+        let spec_f16 = self.ctx.alloc_buffer(spec_elems * 2)?;
+        let spec_f32 = self.ctx.alloc_buffer(spec_elems * 4)?;
+        let last_c = self
+            .stream
+            .last()
+            .map_or(self.pre_split.spec.c_out / 2, |b| b.spec.c_out);
+
+        let batch = self.ctx.begin_batch()?;
+        encode_conv2d_direct_f16(
+            &self.ctx,
+            &batch,
+            cur_buf.as_slice(),
+            self.output_conv_weight_f16.as_slice(),
+            Some(self.output_conv_bias_f32.as_slice()),
+            spec_f16.as_slice(),
+            Conv2dParams {
+                time_len: cur_t,
+                freq_bins: cur_f,
+                c_in: last_c,
+                c_out: 2,
+                k_t: self.output_kernel,
+                k_f: self.output_kernel,
+                pad_t: self.output_kernel / 2,
+                pad_f: self.output_kernel / 2,
+            },
+        )?;
+        batch.memory_barrier();
+        encode_f16_to_f32(
+            &self.ctx,
+            &batch,
+            spec_f16.as_slice(),
+            spec_f32.as_slice(),
+            spec_elems,
+        )?;
+        batch.commit_and_wait()?;
+
+        let spec_host = spec_f32.read_vec::<f32>(0, spec_elems)?;
+        self.istft.inverse(&spec_host, cur_t, cur_f)
+    }
+
+    fn encode_decoder_block(
+        &self,
+        batch: &ace_music_metal_runtime::CommandBatch,
+        arena: &ScratchArena,
+        blk: &DecoderBlockWeights,
+        input: ace_music_metal_runtime::BufferSlice<'_>,
+        output: ace_music_metal_runtime::BufferSlice<'_>,
+        cur_t: usize,
+    ) -> DecoderResult<()> {
+        let s = blk.spec;
+        let act1 = arena.alloc_elems::<f16>(cur_t * s.in_freq * s.c_in)?;
+        let conv1_out = arena.alloc_elems::<f16>(cur_t * s.in_freq * s.c_out)?;
+        let shortcut_proj = arena.alloc_elems::<f16>(cur_t * s.in_freq * s.c_out)?;
+
+        // Main: act -> conv1 (3x3) -> act (reused!) -> transposed_conv + fused nearest shortcut
+        encode_snake_beta_2d_f16(
+            &self.ctx,
+            batch,
+            input,
+            blk.act_alpha_f32.as_slice(),
+            blk.act_inv_beta_f32.as_slice(),
+            act1,
+            cur_t,
+            s.in_freq,
+            s.c_in,
+        )?;
+        // Shortcut: 1x1 projection before upsampling (commutes with nearest-neighbor upsample!)
+        encode_conv2d_direct_f16(
+            &self.ctx,
+            batch,
+            input,
+            blk.proj_weight_f16.as_slice(),
+            Some(blk.proj_bias_f32.as_slice()),
+            shortcut_proj,
+            Conv2dParams {
+                time_len: cur_t,
+                freq_bins: s.in_freq,
+                c_in: s.c_in,
+                c_out: s.c_out,
+                k_t: 1,
+                k_f: 1,
+                pad_t: 0,
+                pad_f: 0,
+            },
+        )?;
+        batch.memory_barrier();
+
+        encode_conv2d_direct_f16(
+            &self.ctx,
+            batch,
+            act1,
+            blk.conv1_weight_f16.as_slice(),
+            Some(blk.conv1_bias_f32.as_slice()),
+            conv1_out,
+            Conv2dParams {
+                time_len: cur_t,
+                freq_bins: s.in_freq,
+                c_in: s.c_in,
+                c_out: s.c_out,
+                k_t: 3,
+                k_f: 3,
+                pad_t: 1,
+                pad_f: 1,
+            },
+        )?;
+        batch.memory_barrier();
+
+        // Upstream reuses `blk.act` (same per-frequency parameters) a second time after `conv1`.
+        encode_snake_beta_2d_f16(
+            &self.ctx,
+            batch,
+            conv1_out,
+            blk.act_alpha_f32.as_slice(),
+            blk.act_inv_beta_f32.as_slice(),
+            conv1_out,
+            cur_t,
+            s.in_freq,
+            s.c_out,
+        )?;
+        batch.memory_barrier();
+
+        encode_conv_transpose2d_phase_f16(
+            &self.ctx,
+            batch,
+            conv1_out,
+            blk.tconv_weight_f16.as_slice(),
+            Some(blk.tconv_bias_f32.as_slice()),
+            Some(shortcut_proj),
+            output,
+            ConvTranspose2dParams {
+                in_t: cur_t,
+                in_f: s.in_freq,
+                c_in: s.c_out,
+                c_out: s.c_out,
+                k_t: s.k_t,
+                k_f: s.k_f,
+                stride_t: s.stride_t,
+                stride_f: s.stride_f,
+                pad_t: s.pad_t,
+                pad_f: s.pad_f,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_precision_loss)]
+mod tests {
+    use super::*;
+    use crate::mastering::{master_stereo_pcm, write_wav_24bit_stereo};
+
+    #[test]
+    fn test_should_compute_upstream_overlapping_decoder_chunks() {
+        let chunks = compute_decoder_chunks(260, 128, 32);
+        assert!(chunks.is_ok());
+        if let Ok(chunks) = chunks {
+            assert_eq!(chunks.len(), 3);
+            assert_eq!(
+                chunks.first().map(|c| (c.start, c.end, c.keep_local_end)),
+                Some((0, 128, 112))
+            );
+            assert_eq!(chunks.last().map(|c| (c.start, c.end)), Some((132, 260)));
+            let total_kept: usize = chunks
+                .iter()
+                .map(|c| c.keep_local_end - c.keep_local_start)
+                .sum();
+            assert_eq!(total_kept, 260);
+        }
+    }
+
+    fn f32_buf(ctx: &MetalContext, n: usize, val: f32) -> MetalBuffer {
+        ctx.buffer_from_slice(&vec![val; n])
+            .unwrap_or_else(|_| unreachable!())
+    }
+
+    fn f16_buf(ctx: &MetalContext, n: usize, scale: f32) -> MetalBuffer {
+        let v: Vec<f16> = (0..n)
+            .map(|i| f16::from_f32(((i % 11) as f32 - 5.0) * scale))
+            .collect();
+        ctx.buffer_from_slice(&v).unwrap_or_else(|_| unreachable!())
+    }
+
+    fn synthetic_block(ctx: &MetalContext, spec: DecoderBlockSpec) -> DecoderBlockWeights {
+        DecoderBlockWeights {
+            spec,
+            act_alpha_f32: f32_buf(ctx, spec.in_freq, 1.0),
+            act_inv_beta_f32: f32_buf(ctx, spec.in_freq, 0.5),
+            conv1_weight_f16: f16_buf(ctx, spec.c_out * 9 * spec.c_in, 0.02),
+            conv1_bias_f32: f32_buf(ctx, spec.c_out, 0.0),
+            tconv_weight_f16: f16_buf(ctx, spec.c_out * spec.k_t * spec.k_f * spec.c_out, 0.02),
+            tconv_bias_f32: f32_buf(ctx, spec.c_out, 0.0),
+            proj_weight_f16: f16_buf(ctx, spec.c_out * spec.c_in, 0.02),
+            proj_bias_f32: f32_buf(ctx, spec.c_out, 0.0),
+        }
+    }
+
+    #[test]
+    fn test_should_run_synthetic_ear_vae2_metal_decode_to_mastered_wav() {
+        let ctx = Arc::new(MetalContext::new().unwrap_or_else(|_| unreachable!()));
+        // Mini 2-stage EAR-VAE2: F: 4 -> 8 -> 16 (fft_size=32, hop=8), T: T -> 2T -> 4T
+        let bn = Bottleneck1dWeights {
+            act1_alpha: f32_buf(&ctx, 8, 1.0),
+            act1_inv_beta: f32_buf(&ctx, 8, 0.5),
+            conv1_weight: f32_buf(&ctx, 32 * 8, 0.02),
+            conv1_bias: f32_buf(&ctx, 32, 0.0),
+            act2_alpha: f32_buf(&ctx, 32, 1.0),
+            act2_inv_beta: f32_buf(&ctx, 32, 0.5),
+            conv2_weight: f32_buf(&ctx, 32 * 32, 0.01),
+            conv2_bias: f32_buf(&ctx, 32, 0.0),
+            shortcut_weight: f32_buf(&ctx, 32 * 8, 0.02),
+            shortcut_bias: f32_buf(&ctx, 32, 0.0),
+            in_channels: 8,
+            out_channels: 32, // 4 freq * 8 ch
+        };
+        let pre = synthetic_block(
+            &ctx,
+            DecoderBlockSpec {
+                c_in: 8,
+                c_out: 16,
+                in_freq: 4,
+                stride_t: 1,
+                stride_f: 1,
+                k_t: 3,
+                k_f: 3,
+                pad_t: 1,
+                pad_f: 1,
+            },
+        );
+        let stream = vec![
+            synthetic_block(
+                &ctx,
+                DecoderBlockSpec {
+                    c_in: 8,
+                    c_out: 8,
+                    in_freq: 4,
+                    stride_t: 2,
+                    stride_f: 2,
+                    k_t: 4,
+                    k_f: 4,
+                    pad_t: 1,
+                    pad_f: 1,
+                },
+            ),
+            synthetic_block(
+                &ctx,
+                DecoderBlockSpec {
+                    c_in: 8,
+                    c_out: 4,
+                    in_freq: 8,
+                    stride_t: 2,
+                    stride_f: 2,
+                    k_t: 4,
+                    k_f: 4,
+                    pad_t: 1,
+                    pad_f: 1,
+                },
+            ),
+        ];
+
+        let decoder = SpecDecoder::from_parts(
+            Arc::clone(&ctx),
+            bn,
+            pre,
+            stream,
+            f16_buf(&ctx, 2 * 9 * 4, 0.05),
+            f32_buf(&ctx, 2, 0.0),
+            3,
+            32,
+            8,
+            4,
+            2,
+        );
+        assert!(decoder.is_ok());
+        if let Ok(decoder) = decoder {
+            let frames = 6usize;
+            let latents: Vec<f32> = (0..frames * 8)
+                .map(|i| ((i % 9) as f32 - 4.0) * 0.2)
+                .collect();
+            let pcm = decoder.decode_latents(&latents, frames);
+            assert!(pcm.is_ok());
+            if let Ok(pcm) = pcm {
+                assert_eq!(pcm.left.len(), frames * 32);
+                assert_eq!(pcm.left.len(), pcm.right.len());
+                assert!(pcm.left.iter().all(|v| v.is_finite()));
+
+                let (ml, mr) = master_stereo_pcm(&pcm.left, &pcm.right);
+                let mut wav = Vec::new();
+                assert!(write_wav_24bit_stereo(&mut wav, &ml, &mr).is_ok());
+                assert_eq!(wav.get(0..4), Some(b"RIFF".as_slice()));
+            }
+        }
+    }
+}

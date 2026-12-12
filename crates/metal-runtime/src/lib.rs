@@ -5,6 +5,7 @@
 //! applications enforce `#![forbid(unsafe_code)]`.
 
 pub mod context;
+pub mod decoder_ops;
 pub mod error;
 pub mod gdn_attn;
 pub mod loader;
