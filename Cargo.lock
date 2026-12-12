@@ -105,6 +105,7 @@ dependencies = [
  "axum",
  "clap",
  "getrandom 0.4.4",
+ "reqwest",
  "serde",
  "serde_json",
  "subtle",
@@ -113,6 +114,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "tracing-subscriber",
+ "url",
  "validator",
 ]
 

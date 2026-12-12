@@ -24,8 +24,9 @@ use std::{
 
 use ace_music_rs_core::{
     ATTRIBUTION_TEXT, ATTRIBUTION_URL, DEFAULT_PORT, ExecutionMode, acemusic_home,
+    default_models_dir,
 };
-use ace_music_rs_server::{HealthResponse, SERVICE_IDENTIFIER};
+use ace_music_rs_server::{HealthResponse, SERVICE_IDENTIFIER, ensure_model_ready};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -524,6 +525,11 @@ async fn start_daemon(
         if !is_process_alive(existing.pid).await {
             remove_state_if_pid(existing.pid).await;
         }
+    }
+
+    if !args.synthetic {
+        let resolved_models_dir = models_dir.clone().unwrap_or_else(default_models_dir);
+        ensure_model_ready(&resolved_models_dir).await?;
     }
 
     let home = acemusic_home();

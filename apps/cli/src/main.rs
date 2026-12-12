@@ -31,13 +31,12 @@ use ace_music_rs_core::{
     SavedSongMeta, Seed, SongLibrary, VERSION, WeightPrecision, find_preset,
 };
 use ace_music_rs_server::{
-    HardwareInfo, HealthResponse, ServerOptions, generate_shutdown_token, run_server_with_options,
-    telemetry,
+    HardwareInfo, HealthResponse, ServerOptions, ensure_model_ready, generate_shutdown_token,
+    run_server_with_options, telemetry,
 };
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
-use tokio::process::Command;
 
 use crate::{
     client::{AceMusicClient, ClientComposeRequest},
@@ -48,9 +47,6 @@ use crate::{
     },
     playback::{open_in_browser, play_wav},
 };
-
-/// Default Hugging Face repository ID for ACE-Music-V1-Flash weights.
-const DEFAULT_HF_REPO: &str = "ACE-Music/ACE-Music-V1-Flash";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -118,9 +114,6 @@ enum Commands {
         #[command(subcommand)]
         action: LibraryAction,
     },
-
-    /// Download `ACE-Music/ACE-Music-V1-Flash` checkpoints from Hugging Face.
-    Download(DownloadArgs),
 
     /// Probe native Apple Metal 3/4 GPU capabilities, local checkpoints, library, and daemon
     /// status.
@@ -262,22 +255,6 @@ enum LibraryAction {
     },
 }
 
-#[derive(Debug, Args)]
-struct DownloadArgs {
-    /// Hugging Face model repository ID.
-    #[arg(long, default_value = DEFAULT_HF_REPO)]
-    repo: String,
-
-    /// Destination directory for model checkpoints (defaults to `--models-dir` or
-    /// `./models/ACE-Music-V1-Flash`).
-    #[arg(long, short = 'o')]
-    output_dir: Option<PathBuf>,
-
-    /// Print the download command without executing it.
-    #[arg(long, default_value_t = false)]
-    dry_run: bool,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ComposeCliOutput {
@@ -411,7 +388,6 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Commands::Download(args) => cmd_download(cli.models_dir.as_deref(), args).await,
         Commands::Info {
             precision,
             loop_depth,
@@ -560,6 +536,7 @@ async fn cmd_compose(
             Arc::new(SyntheticMusicBackend::default())
         } else {
             let dir = resolve_models_dir(models_dir);
+            ensure_model_ready(&dir).await?;
             let ctx = Arc::new(
                 MetalContext::new().context("failed to initialize native Apple Metal runtime")?,
             );
@@ -567,8 +544,7 @@ async fn cmd_compose(
                 ModelManifest::load(&dir, WeightPrecision::default(), LoopDepth::default())
                     .with_context(|| {
                         format!(
-                            "no ACE-Music-V1-Flash weights found in '{}' — run `acemusic \
-                             download`, pass `--models-dir`, or use `--synthetic` for dry-run",
+                            "failed to load ACE-Music-V1-Flash weights from '{}'",
                             dir.display()
                         )
                     })?;
@@ -968,72 +944,6 @@ fn print_library_meta(meta: &SavedSongMeta, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_download(models_dir: Option<&Path>, args: DownloadArgs) -> Result<()> {
-    let target_dir = args
-        .output_dir
-        .unwrap_or_else(|| resolve_models_dir(models_dir));
-
-    let hf_tool = if Command::new("hf")
-        .arg("--version")
-        .output()
-        .await
-        .is_ok_and(|o| o.status.success())
-    {
-        Some("hf")
-    } else if Command::new("huggingface-cli")
-        .arg("--version")
-        .output()
-        .await
-        .is_ok_and(|o| o.status.success())
-    {
-        Some("huggingface-cli")
-    } else {
-        None
-    };
-
-    if args.dry_run || hf_tool.is_none() {
-        let bin = hf_tool.unwrap_or("hf");
-        println!(
-            "{bin} download {} --local-dir {}",
-            args.repo,
-            target_dir.display()
-        );
-        if hf_tool.is_none() && !args.dry_run {
-            bail!(
-                "neither `hf` nor `huggingface-cli` was found on PATH; install `huggingface_hub` \
-                 or run the command printed above manually"
-            );
-        }
-        return Ok(());
-    }
-
-    let bin = hf_tool.unwrap_or("hf");
-    eprintln!(
-        "Downloading {} into '{}' via `{bin}`...",
-        args.repo,
-        target_dir.display()
-    );
-    let status = Command::new(bin)
-        .arg("download")
-        .arg(&args.repo)
-        .arg("--local-dir")
-        .arg(&target_dir)
-        .status()
-        .await
-        .with_context(|| format!("failed invoking `{bin} download`"))?;
-    if !status.success() {
-        bail!("`{bin} download` exited with status {status}");
-    }
-    println!(
-        "Downloaded {} into '{}'. Start the Studio daemon with:\n  acemusic daemon start \
-         --models-dir {} --open",
-        args.repo,
-        target_dir.display(),
-        target_dir.display()
-    );
-    Ok(())
-}
-
 async fn cmd_info(
     models_dir: Option<&Path>,
     library_dir: Option<&Path>,
@@ -1119,9 +1029,9 @@ async fn cmd_info(
         "  Models dir     : {} ({})",
         out.models_dir.display(),
         if out.model_ready {
-            "ready"
+            "cached & ready"
         } else {
-            "not downloaded"
+            "not cached yet (auto-downloads on first run)"
         }
     );
     println!(

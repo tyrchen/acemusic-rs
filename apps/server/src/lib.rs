@@ -1,6 +1,7 @@
 //! Library surface for `ace-music-rs-server`, exporting the loopback HTTP/SSE/Studio/Library
 //! router, idle model-unload watchdog, and server bootstrapper (`clade:DES-438`).
 
+pub mod hub;
 pub mod routes;
 pub mod telemetry;
 
@@ -13,6 +14,10 @@ use ace_music_rs_core::{
     VERSION,
 };
 use anyhow::Context as _;
+pub use hub::{
+    DEFAULT_HF_ENDPOINT, REQUIRED_MODEL_FILES, ensure_model_ready, ensure_model_ready_with_options,
+    is_model_dir_ready,
+};
 pub use routes::{
     ActivityTracker, AppState, ComposeRequest, ComposeResponse, HardwareInfo, HealthResponse,
     IdentityInfo, MAX_CONCURRENT_SSE_STREAMS, MAX_HTTP_BODY_BYTES, SERVICE_IDENTIFIER,
@@ -100,11 +105,11 @@ pub async fn run_server_with_options(
     let backend: Arc<dyn GenerationBackend> = if opts.synthetic {
         Arc::new(SyntheticMusicBackend::default())
     } else {
+        hub::ensure_model_ready(&cfg.models_dir).await?;
         let manifest = ModelManifest::load(&cfg.models_dir, cfg.lm_precision, cfg.loop_depth)
             .with_context(|| {
                 format!(
-                    "failed to discover ACE-Music-V1-Flash weights in '{}' (run `acemusic \
-                     download` or pass --synthetic for dry-run)",
+                    "failed to load ACE-Music-V1-Flash weights from '{}'",
                     cfg.models_dir.display()
                 )
             })?;

@@ -55,17 +55,17 @@
 
   <section class="card">
     <h2>1. 后台 Daemon 与本地 Studio（推荐）</h2>
-    <p>启动持久化后台守护进程后，13 GB 模型常驻统一内存（默认闲置 30 分钟自动卸载、下次调用自动热重载），所有 CLI、Studio 与 Motif Agent 调用共享同一热实例，免去重复加载开销：</p>
-    <pre><code># 启动后台守护进程并打开本地 Studio (http://127.0.0.1:23765/)
-acemusic daemon start --models-dir ~/.acemusic/models/ACE-Music-V1-Flash
+    <p>首次运行会自动将 <code>ACE-Music-V1-Flash</code> 所需权重（约 10.5 GB，支持断点续传与 <code>HF_ENDPOINT</code> / <code>HF_TOKEN</code>）下载到 <code>~/.acemusic/models/ACE-Music-V1-Flash</code>；启动持久化后台守护进程后，模型常驻统一内存（默认闲置 30 分钟自动卸载、下次调用自动热重载），所有 CLI、Studio 与 Motif Agent 调用共享同一热实例：</p>
+    <pre><code># 零配置启动后台守护进程并打开本地 Studio (http://127.0.0.1:23765/)
+acemusic daemon start --open
 acemusic daemon status
 acemusic daemon logs -f
 acemusic daemon stop
 
 # 或前台运行 Studio 并自动在浏览器打开
-acemusic serve --models-dir ~/.acemusic/models/ACE-Music-V1-Flash --open
+acemusic serve --open
 
-# 无权重体验 Studio / 联调接口
+# 无权重快速体验 Studio / 联调接口
 acemusic serve --synthetic --open</code></pre>
   </section>
 

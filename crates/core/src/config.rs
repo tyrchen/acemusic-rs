@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::{CoreError, CoreResult},
+    library::acemusic_home,
     types::{ExecutionMode, LoopDepth, WeightPrecision},
 };
 
@@ -83,8 +84,13 @@ pub struct RuntimeConfig {
     pub request_timeout_secs: u64,
 }
 
-fn default_models_dir() -> PathBuf {
-    PathBuf::from("models")
+/// Default Hugging Face repository ID for `ACE-Music-V1-Flash`.
+pub const DEFAULT_MODEL_REPO: &str = "ACE-Music/ACE-Music-V1-Flash";
+
+/// Resolves the canonical local model cache directory (`~/.acemusic/models/ACE-Music-V1-Flash`).
+#[must_use]
+pub fn default_models_dir() -> PathBuf {
+    acemusic_home().join("models").join("ACE-Music-V1-Flash")
 }
 
 fn default_output_dir() -> PathBuf {

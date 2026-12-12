@@ -17,6 +17,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
@@ -24,6 +25,7 @@ tokio.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+url.workspace = true
 validator.workspace = true
 
 [dev-dependencies]

@@ -38,17 +38,16 @@ acemusic info
 acemusic info --json
 ```
 
-### 2. Download Weights (Hugging Face)
+### 2. Start Warm Daemon & Open Local ACE Music Studio (Zero-Config Auto-Download)
 
-```bash
-acemusic download --output-dir ./models/ACE-Music-V1-Flash
-```
-
-### 3. Start Warm Daemon & Open Local ACE Music Studio
+On first run, `acemusic serve`, `acemusic daemon start`, and `acemusic compose` automatically download only the 15 required `ACE-Music/ACE-Music-V1-Flash` files (~10.5 GB) into `~/.acemusic/models/ACE-Music-V1-Flash` with pure-Rust HTTP Range resume (zero Python required; respects `HF_ENDPOINT` and `HF_TOKEN`):
 
 ```bash
 # Start background daemon with 30m idle Metal weight unload and open http://127.0.0.1:23765/
-acemusic daemon start --models-dir ./models/ACE-Music-V1-Flash --open
+acemusic daemon start --open
+
+# Or run foreground Studio directly:
+acemusic serve --open
 
 # Or try Studio immediately without downloading weights (synthetic dry-run):
 acemusic daemon start --synthetic --open
@@ -58,7 +57,7 @@ acemusic daemon logs -f
 acemusic daemon stop
 ```
 
-### 4. Compose Music from CLI (Auto-Discovers Warm Daemon)
+### 3. Compose Music from CLI (Auto-Discovers Warm Daemon)
 
 ```bash
 # Simple prompt
@@ -74,7 +73,7 @@ acemusic library export <song-id> -o exported.wav
 acemusic library delete <song-id>
 ```
 
-### 5. Agent & Motif Integration
+### 4. Agent & Motif Integration
 
 ```bash
 # Clean JSON on stdout (logs on stderr) — drop-in local background score for Motif episodes:
