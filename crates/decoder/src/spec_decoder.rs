@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use ace_music_metal_runtime::{
-    MetalBuffer, MetalContext, MetalResidencySet, ScratchArena,
+    MetalBuffer, MetalContext, MetalResidencySet, SafetensorsReader, ScratchArena,
     decoder_ops::{
         Conv2dParams, ConvTranspose2dParams, encode_add_f32, encode_conv_transpose2d_phase_f16,
         encode_conv1d_k1_f32, encode_conv2d_direct_f16, encode_f16_to_f32, encode_f32_to_f16,
@@ -346,6 +346,96 @@ impl SpecDecoder {
             chunk_overlap,
             _residency: residency,
         })
+    }
+
+    /// Loads the folded EAR-VAE2 2D `SpecDecoder` directly from `audio_decoder/weights.safetensors`
+    /// (`clade:RES-186` §5, `acemusic/backend/pytorch/audio_decoder.py`).
+    ///
+    /// Expects the official release bundle format where `weight_norm` and `SnakeBeta`
+    /// `alpha`/`inverse_beta` are pre-folded and 2D convolution weights are stored in
+    /// `[C_out, K_t, K_f, C_in]` layout matching our Metal kernels with zero permutation.
+    ///
+    /// # Errors
+    /// Returns [`DecoderError`] on missing tensor, shape mismatch, or Metal failure.
+    pub fn from_safetensors(
+        ctx: Arc<MetalContext>,
+        reader: &SafetensorsReader,
+        fft_size: usize,
+        hop_size: usize,
+        chunk_frames: usize,
+        chunk_overlap: usize,
+    ) -> DecoderResult<Self> {
+        let bottleneck = Bottleneck1dWeights {
+            act1_alpha: reader.load_f32_buffer(&ctx, "bottleneck_block.act.alpha")?,
+            act1_inv_beta: reader.load_f32_buffer(&ctx, "bottleneck_block.act.inverse_beta")?,
+            conv1_weight: reader.load_f32_buffer(&ctx, "bottleneck_block.conv1.weight")?,
+            conv1_bias: reader.load_f32_buffer(&ctx, "bottleneck_block.conv1.bias")?,
+            act2_alpha: reader.load_f32_buffer(&ctx, "bottleneck_block.act2.alpha")?,
+            act2_inv_beta: reader.load_f32_buffer(&ctx, "bottleneck_block.act2.inverse_beta")?,
+            conv2_weight: reader.load_f32_buffer(&ctx, "bottleneck_block.conv2.weight")?,
+            conv2_bias: reader.load_f32_buffer(&ctx, "bottleneck_block.conv2.bias")?,
+            shortcut_weight: reader.load_f32_buffer(&ctx, "bottleneck_block.shortcut.weight")?,
+            shortcut_bias: reader.load_f32_buffer(&ctx, "bottleneck_block.shortcut.bias")?,
+            in_channels: 128,
+            out_channels: 2_048,
+        };
+
+        let load_block = |prefix: &str,
+                          spec: DecoderBlockSpec|
+         -> DecoderResult<DecoderBlockWeights> {
+            Ok(DecoderBlockWeights {
+                spec,
+                act_alpha_f32: reader.load_f32_buffer(&ctx, &format!("{prefix}.act.alpha"))?,
+                act_inv_beta_f32: reader
+                    .load_f32_buffer(&ctx, &format!("{prefix}.act.inverse_beta"))?,
+                conv1_weight_f16: reader
+                    .load_f16_buffer(&ctx, &format!("{prefix}.conv1.weight"))?,
+                conv1_bias_f32: reader.load_f32_buffer(&ctx, &format!("{prefix}.conv1.bias"))?,
+                tconv_weight_f16: reader
+                    .load_f16_buffer(&ctx, &format!("{prefix}.transposed_conv.weight"))?,
+                tconv_bias_f32: reader
+                    .load_f32_buffer(&ctx, &format!("{prefix}.transposed_conv.bias"))?,
+                proj_weight_f16: reader
+                    .load_f16_buffer(&ctx, &format!("{prefix}.projection.weight"))?,
+                proj_bias_f32: reader
+                    .load_f32_buffer(&ctx, &format!("{prefix}.projection.bias"))?,
+            })
+        };
+
+        let pre_split_spec = DecoderBlockSpec {
+            c_in: 256,
+            c_out: 512,
+            in_freq: 8,
+            stride_t: 1,
+            stride_f: 1,
+            k_t: 3,
+            k_f: 3,
+            pad_t: 1,
+            pad_f: 1,
+        };
+        let pre_split = load_block("pre_split_block", pre_split_spec)?;
+
+        let mut stream = Vec::with_capacity(EAR_VAE2_STREAM_SPECS.len());
+        for (idx, &spec) in EAR_VAE2_STREAM_SPECS.iter().enumerate() {
+            stream.push(load_block(&format!("decoder_stream.{idx}"), spec)?);
+        }
+
+        let output_conv_weight_f16 = reader.load_f16_buffer(&ctx, "output_conv.weight")?;
+        let output_conv_bias_f32 = reader.load_f32_buffer(&ctx, "output_conv.bias")?;
+
+        Self::from_parts(
+            ctx,
+            bottleneck,
+            pre_split,
+            stream,
+            output_conv_weight_f16,
+            output_conv_bias_f32,
+            7,
+            fft_size,
+            hop_size,
+            chunk_frames,
+            chunk_overlap,
+        )
     }
 
     /// Decodes a latent sequence `[total_frames, in_channels]` (FP32) into 48 kHz stereo PCM

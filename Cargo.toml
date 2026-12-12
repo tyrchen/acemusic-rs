@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/core", "crates/metal-runtime", "crates/lm", "crates/decoder", "apps/server"]
+members = [
+    "crates/core",
+    "crates/metal-runtime",
+    "crates/lm",
+    "crates/decoder",
+    "crates/dit",
+    "apps/server",
+]
 resolver = "3"
 
 [workspace.package]
@@ -44,6 +51,7 @@ validator = { version = "0.21.0", features = ["derive"] }
 
 # workspace crates
 ace-music-decoder = { path = "crates/decoder" }
+ace-music-dit = { path = "crates/dit" }
 ace-music-lm = { path = "crates/lm" }
 ace-music-metal-runtime = { path = "crates/metal-runtime" }
 ace-music-rs-core = { path = "crates/core" }

@@ -12,7 +12,7 @@ use std::{
 };
 
 use ace_music_rs_core::WeightPrecision;
-use half::bf16;
+use half::{bf16, f16};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -402,6 +402,194 @@ impl SafetensorsReader {
             WeightPrecision::Int4 => {
                 let raw = self.read_raw_bytes(weight_name)?;
                 let bf16_vals = bytes_to_bf16_vec(&raw)?;
+                quantize_bf16_to_int4_g32(ctx, &bf16_vals, out_features, in_features, bias)
+            }
+        }
+    }
+
+    /// Reads tensor `name` into a host `Vec<f32>`, converting from `F32`, `BF16`, or `F16`.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] if the tensor is missing or has an unsupported float dtype.
+    pub fn load_f32_vec(&self, name: &str) -> MetalResult<Vec<f32>> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        let raw = self.read_raw_bytes(name)?;
+        match info.dtype.as_str() {
+            "F32" => {
+                let (chunks, rem) = raw.as_chunks::<4>();
+                if !rem.is_empty() {
+                    return Err(MetalError::Safetensors(format!(
+                        "F32 tensor '{name}' byte length not divisible by 4"
+                    )));
+                }
+                Ok(chunks.iter().copied().map(f32::from_le_bytes).collect())
+            }
+            "BF16" => {
+                let vals = bytes_to_bf16_vec(&raw)?;
+                Ok(vals.into_iter().map(bf16::to_f32).collect())
+            }
+            "F16" => {
+                let (chunks, rem) = raw.as_chunks::<2>();
+                if !rem.is_empty() {
+                    return Err(MetalError::Safetensors(format!(
+                        "F16 tensor '{name}' byte length not divisible by 2"
+                    )));
+                }
+                Ok(chunks
+                    .iter()
+                    .copied()
+                    .map(|b| f16::from_le_bytes(b).to_f32())
+                    .collect())
+            }
+            other => Err(MetalError::Safetensors(format!(
+                "expected float tensor for '{name}', got '{other}'"
+            ))),
+        }
+    }
+
+    /// Loads tensor `name` into a unified-memory `f32` [`MetalBuffer`].
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on missing tensor, unsupported dtype, or allocation failure.
+    pub fn load_f32_buffer(&self, ctx: &MetalContext, name: &str) -> MetalResult<MetalBuffer> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        if info.dtype == "F32" {
+            return self.load_buffer(ctx, name);
+        }
+        let vals = self.load_f32_vec(name)?;
+        ctx.buffer_from_slice(&vals)
+    }
+
+    /// Loads tensor `name` into a unified-memory `bf16` [`MetalBuffer`].
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on missing tensor, unsupported dtype, or allocation failure.
+    pub fn load_bf16_buffer(&self, ctx: &MetalContext, name: &str) -> MetalResult<MetalBuffer> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        if info.dtype == "BF16" {
+            return self.load_buffer(ctx, name);
+        }
+        let vals: Vec<bf16> = self
+            .load_f32_vec(name)?
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect();
+        ctx.buffer_from_slice(&vals)
+    }
+
+    /// Loads tensor `name` into a unified-memory `f16` [`MetalBuffer`].
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on missing tensor, unsupported dtype, or allocation failure.
+    pub fn load_f16_buffer(&self, ctx: &MetalContext, name: &str) -> MetalResult<MetalBuffer> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{name}'")))?;
+        if info.dtype == "F16" {
+            return self.load_buffer(ctx, name);
+        }
+        let vals: Vec<f16> = self
+            .load_f32_vec(name)?
+            .into_iter()
+            .map(f16::from_f32)
+            .collect();
+        ctx.buffer_from_slice(&vals)
+    }
+
+    /// Loads a 2D `[out, in]` or 1x1-conv `[out, in, 1]` (or transposed `[in, out, 1]`) linear
+    /// weight into [`LinearWeight`], supporting `BF16`, `F16`, or `F32` source tensors and optional
+    /// group-32 INT8/INT4 quantization.
+    ///
+    /// # Errors
+    /// Returns [`MetalError`] on missing tensor, shape mismatch, or I/O failure.
+    pub fn load_linear_flex(
+        &self,
+        ctx: &MetalContext,
+        weight_name: &str,
+        bias_name: Option<&str>,
+        transpose_2d: bool,
+        precision: WeightPrecision,
+    ) -> MetalResult<LinearWeight> {
+        let info = self
+            .tensors
+            .get(weight_name)
+            .ok_or_else(|| MetalError::Safetensors(format!("missing tensor '{weight_name}'")))?;
+        let (raw_rows, raw_cols) = match info.shape.as_slice() {
+            &[r, c] | &[r, c, 1] => (r, c),
+            other => {
+                return Err(MetalError::Shape(format!(
+                    "expected 2D or [R, C, 1] tensor for '{weight_name}', got {other:?}"
+                )));
+            }
+        };
+        let (out_features, in_features) = if transpose_2d {
+            (raw_cols, raw_rows)
+        } else {
+            (raw_rows, raw_cols)
+        };
+
+        // Fast path: non-transposed BF16 2D matrix directly uses `load_bf16_linear`.
+        if !transpose_2d && info.dtype == "BF16" && info.shape.len() == 2 {
+            return self.load_bf16_linear(ctx, weight_name, bias_name, precision);
+        }
+
+        let bias = match bias_name {
+            Some(bname) if self.contains(bname) => {
+                let binfo = self
+                    .tensors
+                    .get(bname)
+                    .ok_or_else(|| MetalError::Safetensors(format!("missing bias '{bname}'")))?;
+                if binfo.shape.as_slice() != [out_features] {
+                    return Err(MetalError::Shape(format!(
+                        "bias '{bname}' shape {:?} != [{out_features}]",
+                        binfo.shape
+                    )));
+                }
+                Some(self.load_bf16_buffer(ctx, bname)?)
+            }
+            _ => None,
+        };
+
+        let vals_f32 = self.load_f32_vec(weight_name)?;
+        let mut bf16_vals = Vec::with_capacity(out_features.saturating_mul(in_features));
+        if transpose_2d {
+            for r in 0..out_features {
+                for c in 0..in_features {
+                    let v = vals_f32
+                        .get(c.saturating_mul(out_features).saturating_add(r))
+                        .copied()
+                        .unwrap_or(0.0);
+                    bf16_vals.push(bf16::from_f32(v));
+                }
+            }
+        } else {
+            bf16_vals.extend(vals_f32.into_iter().map(bf16::from_f32));
+        }
+
+        match precision {
+            WeightPrecision::Bf16 => {
+                let weight = ctx.buffer_from_slice(&bf16_vals)?;
+                Ok(LinearWeight::Bf16 {
+                    weight,
+                    bias,
+                    in_features,
+                    out_features,
+                })
+            }
+            WeightPrecision::Int8 => {
+                quantize_bf16_to_int8_g32(ctx, &bf16_vals, out_features, in_features, bias)
+            }
+            WeightPrecision::Int4 => {
                 quantize_bf16_to_int4_g32(ctx, &bf16_vals, out_features, in_features, bias)
             }
         }
