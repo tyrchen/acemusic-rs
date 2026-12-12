@@ -1,16 +1,19 @@
 # ace-music-rs
 
-Pure-Rust, **Zero-MLX** native **Apple Metal 3/4** local inference engine and HTTP/SSE serving daemon for **[ACE-Music-V1-Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)** (up to 10-minute 48 kHz stereo songs).
+Pure-Rust, **Zero-MLX** native **Apple Metal 3/4** local music engine, **`acemusic`** CLI, background daemon, and offline **ACE Music Studio** WebUI for **[ACE-Music-V1-Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)** (up to 10-minute 48 kHz 24-bit stereo songs).
 
 Powered by **[ACE Music](https://acemusic.ai)**.
 
-## Architecture Highlights
+## Highlights
 
-- **Zero MLX, Zero Python**: 100% Rust (`edition = "2024"`) + `objc2-metal` + AOT-compiled dual-standard `.metallib` (`-std=metal3.1` & `-std=metal4.0` with Metal 4 NAX `mpp::tensor_ops::matmul2d` and strict `-fno-fast-math`), embedded directly into the binary (~78 KiB).
-- **Looped Qwen3.5-2B Language Model (`crates/lm`)**: 24 physical layers (`18 GDN + 6 Full Attention`) expanded to `16 + 8 * depth` logical visits with orthogonal boundary injection (`orthoinj`), strict-FP32 GDN recurrent state (`[16, 128, 128]`), 32,770-row music-stage LM head slicing, exact FP32 frequency-powered window repetition penalty, 3-stage FSM (`plan` / `abc` / `music`), and lossless `DSpark` speculative verification.
-- **2B Flow-Matching DiT & BF16 Text Encoders (`crates/dit`)**: Bidirectional Qwen3.5 tower with odd-layer reverse GDN scan, mandatory Layers 18–23 Audio Refiner, deterministic Threefry2x32-20 noise, 15-step (16-NFE) variable-step AB3 ODE solver, 240-locked + 16-redo continuation, and causal BF16 `prompt_encoder`/`lyrics_encoder` with 8-entry LRU cache.
-- **EAR-VAE2 2D Spectrogram Decoder & Mastering (`crates/decoder`)**: 1D FP32 bottleneck + 7-stage 2D `Conv2d`/`ConvTranspose2d` with per-frequency `SnakeBeta`, 128/32 chunked decoding, strict-FP32 4096-point centered iSTFT (`hop = 480`), BS.1770 `-16 LUFS` loudness normalization, 4× oversampled 271-tap soft clip, and 24-bit 48 kHz stereo WAV output.
-- **Actor Pipeline & Loopback HTTP/SSE Server (`crates/pipeline`, `apps/server`, `apps/cli`)**: Exact 256-frame first-window TTFA streaming, linear PCM overlap crossfade, `< 500 ms` `AtomicBool` cancellation, `127.0.0.1` loopback-only Axum server with 256 KiB body limit, SSE replay streaming, and unified `acemusic-cli`.
+- **Unified `acemusic` CLI + Warm Background Daemon**: Keep Apple Metal weights warm in unified memory across CLI & agent invocations (`acemusic daemon start`), with automatic local daemon discovery in `acemusic compose` and idle Metal weight unloading (`--idle-timeout 30m`) that auto-reloads on the next request.
+- **Offline Local Studio WebUI (`GET /`) & Docs (`GET /docs`)**: Embedded single-file warm-editorial creative studio (bilingual ZH/EN), curated style & Motif video-scoring presets, live 3-stage SSE generation telemetry (`<think>` plan + `<abc>` notation + progress), Web Audio interactive waveform player, one-click Save to `~/.acemusic/library`, Remix, and CLI/Motif command copy.
+- **Agent & Motif Ready**: Clean machine-readable `--json` output on `stdout` (all diagnostics strictly on `stderr`), built-in Motif film-score presets (`motif-tech`, `motif-doc`, `motif-cinematic`, `motif-warm-piano`, `orchestral-epic`), and synchronous `POST /v1/compose` returning JSON metadata or raw 24-bit WAV bytes.
+- **Zero MLX, Zero Python**: 100% Rust (`edition = "2024"`) + `objc2-metal` + AOT-compiled dual-standard `.metallib` (`-std=metal3.1` & `-std=metal4.0` with Metal 4 NAX `mpp::tensor_ops::matmul2d` and strict `-fno-fast-math`), embedded directly into the binary.
+- **Full Native 3-Stage Architecture**:
+  - `crates/lm` — Looped Qwen3.5-2B LM (`18 GDN + 6 Full Attention`, `orthoinj`, strict-FP32 GDN state, 32,770-row music-stage head, 3-stage FSM, lossless `DSpark` verification)
+  - `crates/dit` — 2B Flow-Matching DiT (bidirectional Qwen3.5 + odd-layer reverse GDN + Layers 18–23 Audio Refiner, Threefry2x32-20, 15-step variable AB3 ODE, 240-locked + 16-redo continuation, BF16 text encoders with 8-entry LRU cache)
+  - `crates/decoder` — EAR-VAE2 2D spectrogram decoder + 128/32 chunking + strict-FP32 4096-pt centered iSTFT (`hop = 480`) + BS.1770 `-16 LUFS` loudness mastering + 4× oversampled 271-tap soft clip + 24-bit 48 kHz WAV encoder.
 
 ## Design Documents (Clade)
 
@@ -19,64 +22,99 @@ Powered by **[ACE Music](https://acemusic.ai)**.
 - System Design: `clade:DES-438`
 - Phased Implementation Plan: `clade:PLAN-103`
 
+## Install `acemusic`
+
+```bash
+make install
+# or: cargo install --path apps/cli --force
+```
+
 ## Quick Start
 
-### 1. Probe Apple Metal 3/4 GPU
+### 1. Probe Apple Metal 3/4 GPU & Environment
 
 ```bash
-cargo run --release -p acemusic-cli -- hardware
+acemusic info
+acemusic info --json
 ```
 
-### 2. Inspect Local Weights
+### 2. Download Weights (Hugging Face)
 
 ```bash
-huggingface-cli download ACE-Music/ACE-Music-V1-Flash --local-dir ./models/ACE-Music-V1-Flash
-cargo run --release -p acemusic-cli -- info --models-dir ./models/ACE-Music-V1-Flash
+acemusic download --output-dir ./models/ACE-Music-V1-Flash
 ```
 
-### 3. Generate Audio Locally (CLI)
+### 3. Start Warm Daemon & Open Local ACE Music Studio
 
 ```bash
-# Real weights on native Metal:
-cargo run --release -p acemusic-cli -- generate \
-  --models-dir ./models/ACE-Music-V1-Flash \
-  --caption "Warm analog synthpop with crisp drums and bright arpeggios" \
-  --duration 60 \
-  --output song.wav
+# Start background daemon with 30m idle Metal weight unload and open http://127.0.0.1:23765/
+acemusic daemon start --models-dir ./models/ACE-Music-V1-Flash --open
 
-# Weight-free deterministic dry-run (verifies timeline crossfade + -16 LUFS 24-bit WAV):
-cargo run --release -p acemusic-cli -- generate \
-  --synthetic \
-  --caption "Dry run smoke test" \
-  --output dry_run.wav
+# Or try Studio immediately without downloading weights (synthetic dry-run):
+acemusic daemon start --synthetic --open
+
+acemusic daemon status
+acemusic daemon logs -f
+acemusic daemon stop
 ```
 
-### 4. Run Local Loopback HTTP/SSE Server (`127.0.0.1:23765`)
+### 4. Compose Music from CLI (Auto-Discovers Warm Daemon)
 
 ```bash
-cargo run --release -p ace-music-rs-server -- --models-dir ./models/ACE-Music-V1-Flash
-# Or dry-run mode without weights:
-make serve-synthetic
+# Simple prompt
+acemusic compose "Warm analog synthpop with crisp drums and bright arpeggios" -d 60 -o song.wav
+
+# Use a built-in preset, save to local library, and play via macOS afplay
+acemusic presets
+acemusic compose --preset indie-folk -d 90 --save "Evening Acoustic" -o folk.wav --play
+
+# Manage persistent library (~/.acemusic/library)
+acemusic library list
+acemusic library export <song-id> -o exported.wav
+acemusic library delete <song-id>
 ```
 
-HTTP Endpoints:
-- `GET /api/identity` — service metadata & ACE Music attribution
-- `GET /api/hardware` — native Metal GPU & NAX capabilities
-- `POST /api/songs` — submit validated `GenerationRequest` (`202 Accepted`)
-- `GET /api/songs/{id}` — session status snapshot
-- `GET /api/songs/{id}/events` — SSE stream (`planReady`, `abcReady`, `progress`, `pcmChunk`, `completed`)
-- `POST /api/songs/{id}/cancel` — cancel in-flight generation (`< 500 ms`)
-- `GET /api/songs/{id}/audio.wav` — download mastered `-16 LUFS` 24-bit 48 kHz stereo WAV
+### 5. Agent & Motif Integration
 
-## Common Tasks
+```bash
+# Clean JSON on stdout (logs on stderr) — drop-in local background score for Motif episodes:
+acemusic compose \
+  --preset motif-tech \
+  --duration 90 \
+  --seed 42 \
+  -o build/zh/score.wav \
+  --json
+
+# Or call the warm daemon directly over HTTP (returns raw 24-bit stereo WAV):
+curl -sS -X POST http://127.0.0.1:23765/v1/compose \
+  -H 'content-type: application/json' \
+  -d '{"preset":"motif-doc","duration":75,"format":"wav"}' \
+  -o build/zh/score.wav
+```
+
+## HTTP Endpoints (`http://127.0.0.1:23765`)
+
+- `GET /` — Offline **ACE Music Studio** WebUI (ZH/EN)
+- `GET /docs` — Offline CLI, Daemon, HTTP API & Motif integration reference
+- `GET /health` — Live daemon & Metal weight residency telemetry (`service: "acemusic"`)
+- `GET /api/identity` & `GET /api/hardware` — Attribution & Apple Metal 3/4 capabilities
+- `GET /api/presets` — Built-in music & Motif video-scoring presets
+- `POST /v1/compose` — Synchronous agent endpoint (`format: "json"` or `"wav"`)
+- `POST /api/songs` / `GET /api/songs/{id}` / `GET /api/songs/{id}/events` (SSE) / `POST /api/songs/{id}/cancel` / `GET /api/songs/{id}/audio.wav`
+- `GET /api/library` / `POST /api/songs/{id}/save` / `GET /api/library/{id}` / `GET /api/library/{id}/audio.wav` / `DELETE /api/library/{id}`
+- `POST /internal/shutdown` — Authenticated graceful daemon shutdown (`x-acemusic-token`)
+
+## Common Development Tasks
 
 ```bash
 make fmt                  # cargo +nightly fmt --all
-make lint                 # fmt check + clippy -D warnings
+make lint                 # fmt check + strict pedantic clippy -D warnings
+make doc                  # RUSTDOCFLAGS="-D warnings" cargo doc
 make test                 # workspace unit, integration, and doc tests
 make audit                # cargo audit + cargo deny check
-make probe                # probe local Apple Metal GPU capabilities
-make serve-synthetic      # start loopback HTTP/SSE server in synthetic dry-run mode
+make install              # install `acemusic` into ~/.cargo/bin
+make probe                # inspect Apple Metal GPU, models, library, and daemon
+make studio-synthetic     # launch foreground Studio WebUI in synthetic dry-run mode
 make test-real-checkpoint # run #[ignore] E2E test with ACEMUSIC_MODELS_DIR set
 ```
 

@@ -1,0 +1,1088 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ACE Music Studio — Native Apple Metal</title>
+<style>
+  :root {
+    --bg: #faf9f5;
+    --surface: #ffffff;
+    --surface-2: #f4f1ea;
+    --surface-3: #ece7dc;
+    --border: #e6e1d6;
+    --border-hi: #d3ccbe;
+    --text: #1f1d1a;
+    --muted: #6f6a61;
+    --accent: #c96442;
+    --accent-hover: #b55434;
+    --accent-bg: #fbf1ec;
+    --accent-border: rgba(201, 100, 66, 0.36);
+    --amber: #9c6322;
+    --amber-bg: #fbf4e6;
+    --ok: #2d7a56;
+    --ok-bg: #edf7f1;
+    --danger: #b93b2f;
+    --danger-bg: #fdf1f0;
+    --shadow-sm: 0 1px 2px rgba(28, 24, 18, 0.04);
+    --shadow-md: 0 2px 10px rgba(28, 24, 18, 0.045), 0 1px 2px rgba(28, 24, 18, 0.03);
+    --radius: 14px;
+    --serif: "Iowan Old Style", "New York", "Songti SC", "STSong", Georgia, serif;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14.5px; line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, textarea, select { font: inherit; color: inherit; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .app {
+    width: 100%; max-width: 1440px; margin: 0 auto;
+    padding: 18px clamp(16px, 3vw, 40px) 52px;
+  }
+
+  /* Top Bar */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 14px; flex-wrap: wrap; margin-bottom: 20px;
+    padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .logo {
+    width: 38px; height: 38px; border-radius: 10px; background: var(--accent);
+    display: grid; place-items: center; color: #fffaf6; font-weight: 700;
+    font-family: var(--serif); font-size: 17px; letter-spacing: -0.3px;
+    box-shadow: 0 2px 8px rgba(201, 100, 66, 0.25);
+  }
+  .brand-title {
+    font-family: var(--serif); font-size: 19px; font-weight: 700;
+    letter-spacing: -0.2px; line-height: 1.2;
+  }
+  .status-inline {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12.5px; color: var(--muted); font-family: var(--mono);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--border-hi); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-bg); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-bg); }
+  .dot.err { background: var(--danger); box-shadow: 0 0 0 3px var(--danger-bg); }
+
+  .nav-tabs {
+    display: inline-flex; background: var(--surface-2); padding: 4px;
+    border-radius: 12px; border: 1px solid var(--border); gap: 4px;
+  }
+  .nav-tab {
+    display: inline-flex; align-items: center; gap: 7px;
+    border: none; background: transparent; color: var(--muted);
+    padding: 7px 16px; border-radius: 9px; font-weight: 600; font-size: 13.5px;
+    cursor: pointer; transition: all 0.15s;
+  }
+  .nav-tab:hover { color: var(--text); }
+  .nav-tab.active {
+    background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm);
+  }
+  .badge-count {
+    font-size: 11px; font-family: var(--mono); font-weight: 700;
+    padding: 1px 7px; border-radius: 999px;
+    background: var(--accent-bg); color: var(--accent);
+  }
+  .top-right { display: flex; align-items: center; gap: 10px; }
+  .docs-link {
+    font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 9px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  }
+  .docs-link:hover { border-color: var(--border-hi); text-decoration: none; }
+  .lang-switch {
+    display: inline-flex; background: var(--surface-2); padding: 3px;
+    border-radius: 999px; border: 1px solid var(--border);
+  }
+  .lang-btn {
+    border: none; background: transparent; color: var(--muted);
+    padding: 4px 11px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    cursor: pointer;
+  }
+  .lang-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
+
+  /* Grid Layout */
+  .workspace-grid {
+    display: grid; grid-template-columns: minmax(380px, 490px) minmax(0, 1fr);
+    gap: 18px; align-items: start;
+  }
+  .col { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+  @media (max-width: 1020px) { .workspace-grid { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 18px 20px; box-shadow: var(--shadow-md);
+  }
+  .section-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .section-title {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 15px; font-weight: 700; margin: 0; letter-spacing: -0.1px;
+  }
+  .step-num {
+    width: 22px; height: 22px; border-radius: 50%;
+    background: var(--accent-bg); color: var(--accent);
+    border: 1px solid var(--accent-border);
+    display: inline-grid; place-items: center; font-size: 11.5px; font-weight: 700;
+  }
+  .muted { color: var(--muted); font-size: 12.5px; }
+
+  /* Preset Filter & Grid */
+  .cat-bar { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .chip {
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    cursor: pointer; transition: all 0.14s;
+  }
+  .chip:hover { color: var(--text); border-color: var(--border-hi); }
+  .chip.active {
+    background: var(--accent-bg); color: var(--accent); border-color: var(--accent-border);
+  }
+  .preset-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px; max-height: 196px; overflow-y: auto; padding-right: 2px;
+  }
+  .preset-card {
+    text-align: left; border: 1px solid var(--border); background: var(--bg);
+    border-radius: 10px; padding: 8px 10px; cursor: pointer; transition: all 0.14s;
+  }
+  .preset-card:hover { border-color: var(--border-hi); background: var(--surface-2); }
+  .preset-card.selected {
+    border-color: var(--accent); background: var(--accent-bg);
+  }
+  .preset-name { font-size: 12.5px; font-weight: 700; line-height: 1.3; }
+  .preset-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+
+  /* Form Controls */
+  label.field-label {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; font-weight: 600; color: var(--muted); margin: 12px 0 6px;
+  }
+  label.field-label:first-child { margin-top: 0; }
+  textarea, input[type="text"], input[type="number"], select {
+    width: 100%; border: 1px solid var(--border); border-radius: 10px;
+    background: var(--bg); padding: 9px 11px; outline: none; transition: border-color 0.14s;
+  }
+  textarea:focus, input:focus, select:focus {
+    border-color: var(--accent); background: var(--surface);
+  }
+  textarea { resize: vertical; min-height: 78px; }
+  textarea.lyrics { min-height: 88px; font-family: var(--mono); font-size: 12.5px; }
+
+  .tag-row { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 6px; }
+  .mini-btn {
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+    padding: 2px 8px; border-radius: 6px; font-size: 11.5px; font-family: var(--mono);
+    cursor: pointer;
+  }
+  .mini-btn:hover { color: var(--text); border-color: var(--border-hi); }
+
+  .ctrl-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px;
+  }
+  .range-row { display: flex; align-items: center; gap: 10px; }
+  .range-row input[type="range"] { flex: 1; accent-color: var(--accent); }
+  .dur-pills { display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap; }
+
+  .toggle-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; border-radius: 10px; background: var(--surface-2);
+    border: 1px solid var(--border); margin-top: 10px; font-size: 13px;
+  }
+  .seed-row { display: flex; gap: 6px; }
+  .seed-row input { flex: 1; }
+
+  .btn-primary {
+    width: 100%; margin-top: 14px; border: none; border-radius: 11px;
+    background: var(--accent); color: #fffaf6; font-weight: 700; font-size: 14.5px;
+    padding: 11px 16px; cursor: pointer; transition: background 0.15s, transform 0.08s;
+    box-shadow: 0 2px 8px rgba(201, 100, 66, 0.25);
+  }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-primary:active:not(:disabled) { transform: translateY(1px); }
+  .btn-primary:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-secondary {
+    border: 1px solid var(--border-hi); background: var(--surface); color: var(--text);
+    border-radius: 9px; padding: 7px 12px; font-weight: 600; font-size: 13px; cursor: pointer;
+  }
+  .btn-secondary:hover:not(:disabled) { background: var(--surface-2); }
+  .btn-secondary:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-danger {
+    border: 1px solid rgba(185, 59, 47, 0.32); background: var(--danger-bg); color: var(--danger);
+    border-radius: 9px; padding: 6px 12px; font-weight: 600; font-size: 12.5px; cursor: pointer;
+  }
+
+  /* Stage & Progress */
+  .stage-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .stage-pill {
+    flex: 1; min-width: 120px; padding: 8px 11px; border-radius: 10px;
+    border: 1px solid var(--border); background: var(--bg);
+    font-size: 12px; font-weight: 600; color: var(--muted);
+    display: flex; align-items: center; gap: 7px;
+  }
+  .stage-pill.active {
+    border-color: var(--accent); background: var(--accent-bg); color: var(--accent);
+  }
+  .stage-pill.done {
+    border-color: rgba(45, 122, 86, 0.32); background: var(--ok-bg); color: var(--ok);
+  }
+  .progress-track {
+    height: 7px; border-radius: 999px; background: var(--surface-3); overflow: hidden;
+  }
+  .progress-fill {
+    height: 100%; width: 0%; background: var(--accent);
+    transition: width 0.22s ease-out;
+  }
+  .telemetry {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px; margin-top: 12px;
+  }
+  .metric {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 10px;
+  }
+  .metric-k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  .metric-v { font-family: var(--mono); font-size: 14px; font-weight: 700; margin-top: 2px; }
+
+  .plan-box {
+    margin-top: 12px; padding: 11px 13px; border-radius: 10px;
+    background: var(--surface-2); border: 1px solid var(--border); font-size: 12.5px;
+  }
+  .plan-tags { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
+  .plan-tag {
+    font-family: var(--mono); font-size: 11.5px; padding: 2px 8px; border-radius: 6px;
+    background: var(--surface); border: 1px solid var(--border);
+  }
+  .abc-pre {
+    margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--surface);
+    border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px;
+    max-height: 140px; overflow: auto; white-space: pre-wrap;
+  }
+
+  /* Waveform Player */
+  .wave-wrap {
+    position: relative; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 12px; padding: 12px; margin-top: 4px;
+  }
+  canvas#waveform {
+    width: 100%; height: 104px; display: block; cursor: pointer; border-radius: 6px;
+  }
+  .player-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap; margin-top: 10px;
+  }
+  .play-btn {
+    border: none; background: var(--text); color: #fff; border-radius: 999px;
+    padding: 7px 16px; font-weight: 700; font-size: 13px; cursor: pointer;
+  }
+  .play-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .timecode { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+  .master-badge {
+    font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    background: var(--ok-bg); color: var(--ok); border: 1px solid rgba(45, 122, 86, 0.28);
+  }
+  .action-bar {
+    display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px;
+    padding-top: 12px; border-top: 1px solid var(--border);
+  }
+  .action-bar input[type="text"] { flex: 1; min-width: 160px; padding: 7px 10px; font-size: 13px; }
+  .cli-preview {
+    margin-top: 10px; padding: 9px 11px; border-radius: 9px;
+    background: #1f1d1a; color: #f6f1e7; font-family: var(--mono); font-size: 11.5px;
+    overflow-x: auto; white-space: nowrap;
+  }
+
+  /* Library Tab */
+  .lib-toolbar {
+    display: flex; gap: 10px; align-items: center; justify-content: space-between;
+    margin-bottom: 14px; flex-wrap: wrap;
+  }
+  .lib-toolbar input { max-width: 320px; }
+  .lib-list { display: grid; gap: 12px; }
+  .lib-item {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 15px 18px; box-shadow: var(--shadow-sm);
+    display: flex; flex-direction: column; gap: 9px;
+  }
+  .lib-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .lib-title { font-family: var(--serif); font-size: 16.5px; font-weight: 700; }
+  .lib-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  audio.inline-audio { width: 100%; height: 34px; }
+
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; z-index: 99;
+    background: var(--text); color: #fff; padding: 9px 14px; border-radius: 10px;
+    font-size: 13px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+    opacity: 0; pointer-events: none; transition: opacity 0.2s;
+  }
+  .toast.show { opacity: 1; }
+
+  .footer {
+    margin-top: 32px; padding-top: 16px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+    flex-wrap: wrap; gap: 10px; font-size: 12.5px; color: var(--muted);
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">♫</div>
+      <div>
+        <div class="brand-title">ACE Music Studio</div>
+        <div class="status-inline">
+          <span id="statusDot" class="dot"></span>
+          <span id="statusText">Connecting to native Metal engine...</span>
+        </div>
+      </div>
+    </div>
+
+    <nav class="nav-tabs" role="tablist">
+      <button id="tabStudio" class="nav-tab active" onclick="switchTab('studio')">
+        <span data-i18n="tabStudio">创作台</span>
+      </button>
+      <button id="tabLibrary" class="nav-tab" onclick="switchTab('library')">
+        <span data-i18n="tabLibrary">曲库</span>
+        <span id="libCount" class="badge-count">0</span>
+      </button>
+    </nav>
+
+    <div class="top-right">
+      <a class="docs-link" href="/docs" data-i18n="docsLink">API &amp; Motif 文档</a>
+      <div class="lang-switch">
+        <button id="langZh" class="lang-btn active" onclick="setLang('zh')">中文</button>
+        <button id="langEn" class="lang-btn" onclick="setLang('en')">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- STUDIO VIEW -->
+  <main id="viewStudio" class="workspace-grid">
+    <!-- Left Column: Composer -->
+    <div class="col">
+      <section class="card">
+        <div class="section-head">
+          <h2 class="section-title"><span class="step-num">1</span><span data-i18n="presetsTitle">风格与配乐预设</span></h2>
+          <span class="muted" data-i18n="presetsHint">一键套用，支持 Motif 视频配乐</span>
+        </div>
+        <div id="catBar" class="cat-bar"></div>
+        <div id="presetGrid" class="preset-grid"></div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2 class="section-title"><span class="step-num">2</span><span data-i18n="promptTitle">音乐描述与歌词</span></h2>
+          <span class="muted">⌘/Ctrl + Enter</span>
+        </div>
+
+        <label class="field-label" for="captionInput">
+          <span data-i18n="captionLabel">音乐风格 / 编曲描述 (Caption)</span>
+          <span id="captionLen" class="muted">0 / 4096</span>
+        </label>
+        <textarea id="captionInput" placeholder="例如：Warm analog synthpop with crisp drums, lush Juno pads, and nostalgic lead hook"></textarea>
+
+        <label class="field-label" for="lyricsInput">
+          <span data-i18n="lyricsLabel">歌词 / 段落结构 (Lyrics)</span>
+          <span class="muted" data-i18n="lyricsHint">留空或 [Instrumental] 为纯音乐</span>
+        </label>
+        <div class="tag-row">
+          <button class="mini-btn" onclick="setInstrumental()">[Instrumental]</button>
+          <button class="mini-btn" onclick="insertTag('[Verse]\n')">+ [Verse]</button>
+          <button class="mini-btn" onclick="insertTag('[Chorus]\n')">+ [Chorus]</button>
+          <button class="mini-btn" onclick="insertTag('[Bridge]\n')">+ [Bridge]</button>
+          <button class="mini-btn" onclick="insertTag('[Outro]\n')">+ [Outro]</button>
+        </div>
+        <textarea id="lyricsInput" class="lyrics">[Instrumental]</textarea>
+
+        <label class="field-label">
+          <span data-i18n="durationLabel">目标时长 (Duration)</span>
+          <span id="durationVal" style="font-family:var(--mono);color:var(--text);font-weight:700;">60s (1:00)</span>
+        </label>
+        <div class="range-row">
+          <input id="durationRange" type="range" min="15" max="600" step="5" value="60" oninput="onDurationChange(this.value)" />
+        </div>
+        <div class="dur-pills">
+          <button class="mini-btn" onclick="setDuration(30)">30s</button>
+          <button class="mini-btn" onclick="setDuration(60)">1m</button>
+          <button class="mini-btn" onclick="setDuration(120)">2m</button>
+          <button class="mini-btn" onclick="setDuration(240)">4m</button>
+          <button class="mini-btn" onclick="setDuration(600)">10m</button>
+        </div>
+
+        <div class="ctrl-grid">
+          <div>
+            <label class="field-label" for="bpmInput"><span data-i18n="bpmLabel">速度 BPM（可选）</span></label>
+            <input id="bpmInput" type="number" min="20" max="300" placeholder="Auto (20-300)" />
+          </div>
+          <div>
+            <label class="field-label" for="modeSelect"><span data-i18n="modeLabel">调度模式</span></label>
+            <select id="modeSelect">
+              <option value="streamed">Streamed (Fast TTFA)</option>
+              <option value="whole-song">Whole-Song (Full Context)</option>
+              <option value="staged">Staged (16 GB Low-RAM)</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="seedInput"><span data-i18n="seedLabel">随机种子 (Seed)</span></label>
+            <div class="seed-row">
+              <input id="seedInput" type="number" min="0" placeholder="Random" />
+              <button class="btn-secondary" title="Randomize" onclick="randomizeSeed()">🎲</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <label class="toggle-row" style="width:100%;margin-top:0;cursor:pointer;">
+              <span data-i18n="abcToggle">ABC 乐谱中间层</span>
+              <input id="abcCheck" type="checkbox" />
+            </label>
+          </div>
+        </div>
+
+        <button id="composeBtn" class="btn-primary" onclick="startCompose()">
+          <span data-i18n="composeBtn">开始创作（原生 Metal 渲染）</span>
+        </button>
+      </section>
+    </div>
+
+    <!-- Right Column: Live Stage + Player -->
+    <div class="col">
+      <section class="card">
+        <div class="section-head">
+          <h2 class="section-title"><span class="step-num">3</span><span data-i18n="stageTitle">实时生成舞台</span></h2>
+          <button id="cancelBtn" class="btn-danger hidden" onclick="cancelActive()" data-i18n="cancelBtn">取消生成</button>
+        </div>
+
+        <div class="stage-pills">
+          <div id="pillPlan" class="stage-pill"><span>1</span><span data-i18n="stagePlan">Plan 编曲计划</span></div>
+          <div id="pillAbc" class="stage-pill"><span>2</span><span data-i18n="stageAbc">ABC 乐谱</span></div>
+          <div id="pillMusic" class="stage-pill"><span>3</span><span data-i18n="stageMusic">25Hz LM + DiT + VAE2</span></div>
+        </div>
+
+        <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+        <div id="stageMessage" class="muted" style="margin-top:8px;" data-i18n="idleHint">选择预设或输入音乐描述后点击「开始创作」。</div>
+
+        <div class="telemetry">
+          <div class="metric"><div class="metric-k">TTFA</div><div id="mTtfa" class="metric-v">—</div></div>
+          <div class="metric"><div class="metric-k">Tokens</div><div id="mTokens" class="metric-v">0</div></div>
+          <div class="metric"><div class="metric-k">Frames</div><div id="mFrames" class="metric-v">0</div></div>
+          <div class="metric"><div class="metric-k">Elapsed</div><div id="mElapsed" class="metric-v">—</div></div>
+        </div>
+
+        <div id="planBox" class="plan-box hidden">
+          <div id="planTags" class="plan-tags"></div>
+          <div id="planCaption" style="color:var(--text);"></div>
+          <pre id="abcPre" class="abc-pre hidden"></pre>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2 class="section-title"><span class="step-num">4</span><span data-i18n="playerTitle">母带播放器与导出</span></h2>
+          <span class="master-badge">-16 LUFS · 24-bit · 48 kHz</span>
+        </div>
+
+        <div class="wave-wrap">
+          <canvas id="waveform" width="900" height="208"></canvas>
+          <div class="player-bar">
+            <div style="display:flex;align-items:center;gap:10px;">
+              <button id="playBtn" class="play-btn" disabled onclick="togglePlay()">▶ Play</button>
+              <span id="timecode" class="timecode">0:00 / 0:00</span>
+            </div>
+            <span id="wavSize" class="muted" style="font-family:var(--mono);"></span>
+          </div>
+          <audio id="audioEl" class="hidden"></audio>
+        </div>
+
+        <div class="action-bar">
+          <input id="saveTitleInput" type="text" placeholder="为作品命名以保存到本地曲库..." />
+          <button id="saveLibBtn" class="btn-secondary" disabled onclick="saveCurrentToLibrary()" data-i18n="saveLibBtn">保存到曲库</button>
+          <button id="downloadBtn" class="btn-secondary" disabled onclick="downloadCurrentWav()" data-i18n="downloadBtn">下载 WAV</button>
+          <button class="btn-secondary" onclick="copyCliCmd()" data-i18n="copyCliBtn">复制 CLI / Motif 命令</button>
+        </div>
+        <div id="cliPreview" class="cli-preview">acemusic compose "Warm analog synthpop" --duration 60 -o song.wav</div>
+      </section>
+    </div>
+  </main>
+
+  <!-- LIBRARY VIEW -->
+  <section id="viewLibrary" class="hidden">
+    <div class="card">
+      <div class="lib-toolbar">
+        <div>
+          <h2 class="section-title" style="margin-bottom:2px;" data-i18n="libTitle">本地持久化曲库</h2>
+          <div id="libPathHint" class="muted" style="font-family:var(--mono);">~/.acemusic/library</div>
+        </div>
+        <input id="libSearch" type="text" placeholder="搜索标题、风格描述、预设..." oninput="renderLibrary()" />
+      </div>
+      <div id="libList" class="lib-list"></div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div>
+      Powered by <a href="https://acemusic.ai" target="_blank" rel="noopener"><strong>ACE Music</strong> (acemusic.ai)</a> · Zero-MLX Native Apple Metal 3/4
+    </div>
+    <div id="footerHealth" style="font-family:var(--mono);"></div>
+  </footer>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const I18N = {
+  zh: {
+    tabStudio: "创作台", tabLibrary: "曲库", docsLink: "API & Motif 文档",
+    presetsTitle: "风格与配乐预设", presetsHint: "一键套用，内置 Motif 视频配乐",
+    promptTitle: "音乐描述与歌词", captionLabel: "音乐风格 / 编曲描述 (Caption)",
+    lyricsLabel: "歌词 / 段落结构 (Lyrics)", lyricsHint: "留空或 [Instrumental] 为纯音乐",
+    durationLabel: "目标时长 (Duration)", bpmLabel: "速度 BPM（可选）",
+    modeLabel: "调度模式", seedLabel: "随机种子 (Seed)", abcToggle: "ABC 乐谱中间层",
+    composeBtn: "开始创作（原生 Metal 渲染）", cancelBtn: "取消生成",
+    stageTitle: "实时生成舞台", stagePlan: "Plan 编曲计划", stageAbc: "ABC 乐谱",
+    stageMusic: "25Hz LM + DiT + VAE2", idleHint: "选择预设或输入音乐描述后点击「开始创作」。",
+    playerTitle: "母带播放器与导出", saveLibBtn: "保存到曲库", downloadBtn: "下载 WAV",
+    copyCliBtn: "复制 CLI 命令", libTitle: "本地持久化曲库",
+    catAll: "全部", catMotif: "Motif 配乐", catPop: "流行电子", catAcoustic: "原声器乐", catAmbient: "氛围专注",
+    emptyLib: "曲库暂无保存作品。在「创作台」生成音乐后点击「保存到曲库」即可持久化。",
+    remix: "载入创作台", del: "删除", dl: "下载 WAV", copied: "已复制到剪贴板",
+    savedOk: "已保存到本地曲库", cancelled: "已取消生成"
+  },
+  en: {
+    tabStudio: "Studio", tabLibrary: "Library", docsLink: "API & Motif Docs",
+    presetsTitle: "Style & Film-Score Presets", presetsHint: "One-click presets incl. Motif scoring",
+    promptTitle: "Caption & Lyrics", captionLabel: "Musical Description (Caption)",
+    lyricsLabel: "Lyrics / Structure", lyricsHint: "Leave empty or [Instrumental] for instrumental",
+    durationLabel: "Target Duration", bpmLabel: "Tempo BPM (Optional)",
+    modeLabel: "Schedule Mode", seedLabel: "Seed", abcToggle: "ABC Score Stage",
+    composeBtn: "Compose on Native Metal", cancelBtn: "Cancel",
+    stageTitle: "Live Generation Stage", stagePlan: "Plan (<think>)", stageAbc: "ABC Score",
+    stageMusic: "25Hz LM + DiT + VAE2", idleHint: "Pick a preset or write a caption, then click Compose.",
+    playerTitle: "Mastered Player & Export", saveLibBtn: "Save to Library", downloadBtn: "Download WAV",
+    copyCliBtn: "Copy CLI Command", libTitle: "Local Song Library",
+    catAll: "All", catMotif: "Motif Score", catPop: "Pop & Synth", catAcoustic: "Acoustic", catAmbient: "Ambient",
+    emptyLib: "No saved tracks yet. Generate a piece in Studio and click Save to Library.",
+    remix: "Load in Studio", del: "Delete", dl: "Download WAV", copied: "Copied to clipboard",
+    savedOk: "Saved to local library", cancelled: "Generation cancelled"
+  }
+};
+
+let lang = "zh";
+let presets = [];
+let activeCat = "all";
+let selectedPresetId = null;
+let libraryItems = [];
+let activeSessionId = null;
+let activeEventSource = null;
+let currentWavUrl = null;
+let wavePeaks = null;
+
+const $ = (id) => document.getElementById(id);
+const audioEl = $("audioEl");
+const canvas = $("waveform");
+const ctx2d = canvas.getContext("2d");
+
+function t(k) { return (I18N[lang] && I18N[lang][k]) || k; }
+function toast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  setTimeout(() => el.classList.remove("show"), 2400);
+}
+function fmtTime(sec) {
+  if (!isFinite(sec) || sec < 0) return "0:00";
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+function fmtBytes(b) {
+  if (!b) return "";
+  return b >= 1048576 ? `${(b / 1048576).toFixed(2)} MiB` : `${(b / 1024).toFixed(1)} KiB`;
+}
+
+function setLang(next) {
+  lang = next;
+  $("langZh").classList.toggle("active", next === "zh");
+  $("langEn").classList.toggle("active", next === "en");
+  document.querySelectorAll("[data-i18n]").forEach((el) => {
+    const key = el.getAttribute("data-i18n");
+    if (I18N[lang][key]) el.textContent = I18N[lang][key];
+  });
+  renderCategories();
+  renderPresets();
+  renderLibrary();
+}
+
+function switchTab(tab) {
+  $("tabStudio").classList.toggle("active", tab === "studio");
+  $("tabLibrary").classList.toggle("active", tab === "library");
+  $("viewStudio").classList.toggle("hidden", tab !== "studio");
+  $("viewLibrary").classList.toggle("hidden", tab !== "library");
+  if (tab === "library") fetchLibrary();
+}
+
+function onDurationChange(val) {
+  const s = Number(val);
+  $("durationVal").textContent = `${s}s (${fmtTime(s)})`;
+  updateCliPreview();
+}
+function setDuration(s) {
+  $("durationRange").value = String(s);
+  onDurationChange(s);
+}
+function setInstrumental() {
+  $("lyricsInput").value = "[Instrumental]";
+  updateCliPreview();
+}
+function insertTag(tag) {
+  const ta = $("lyricsInput");
+  if (ta.value.trim() === "[Instrumental]") ta.value = "";
+  const sep = ta.value.length && !ta.value.endsWith("\n") ? "\n\n" : "";
+  ta.value += sep + tag;
+  ta.focus();
+  updateCliPreview();
+}
+function randomizeSeed() {
+  $("seedInput").value = String(Math.floor(Math.random() * 1_000_000));
+  updateCliPreview();
+}
+
+function buildCliCommand(opts) {
+  const parts = ["acemusic compose"];
+  if (opts.preset) parts.push(`--preset ${opts.preset}`);
+  const cap = (opts.caption || "").trim().replace(/"/g, '\\"');
+  if (cap && (!opts.preset || cap !== (presets.find(p => p.id === opts.preset)?.caption || ""))) {
+    parts.push(`"${cap}"`);
+  }
+  if (opts.duration) parts.push(`--duration ${opts.duration}`);
+  if (opts.bpm) parts.push(`--bpm ${opts.bpm}`);
+  if (opts.lyrics && opts.lyrics.trim() && opts.lyrics.trim() !== "[Instrumental]") {
+    parts.push(`--lyrics "${opts.lyrics.trim().replace(/\n/g, "\\n").replace(/"/g, '\\"')}"`);
+  }
+  if (opts.useAbc) parts.push("--abc");
+  if (opts.mode && opts.mode !== "streamed") parts.push(`--mode ${opts.mode}`);
+  if (opts.seed !== "" && opts.seed !== null && opts.seed !== undefined) parts.push(`--seed ${opts.seed}`);
+  parts.push("-o output.wav");
+  return parts.join(" ");
+}
+
+function updateCliPreview() {
+  const cap = $("captionInput").value;
+  $("captionLen").textContent = `${new TextEncoder().encode(cap).length} / 4096`;
+  const cmd = buildCliCommand({
+    preset: selectedPresetId,
+    caption: cap,
+    lyrics: $("lyricsInput").value,
+    duration: Number($("durationRange").value),
+    bpm: $("bpmInput").value ? Number($("bpmInput").value) : null,
+    useAbc: $("abcCheck").checked,
+    mode: $("modeSelect").value,
+    seed: $("seedInput").value
+  });
+  $("cliPreview").textContent = cmd;
+}
+
+function copyCliCmd() {
+  navigator.clipboard.writeText($("cliPreview").textContent).then(() => toast(t("copied")));
+}
+
+function renderCategories() {
+  const cats = [
+    ["all", t("catAll")],
+    ["motif", t("catMotif")],
+    ["pop", t("catPop")],
+    ["acoustic", t("catAcoustic")],
+    ["ambient", t("catAmbient")]
+  ];
+  $("catBar").innerHTML = cats.map(([id, label]) =>
+    `<button class="chip ${activeCat === id ? "active" : ""}" onclick="activeCat='${id}';renderCategories();renderPresets();">${label}</button>`
+  ).join("");
+}
+
+function renderPresets() {
+  const filtered = activeCat === "all" ? presets : presets.filter(p => p.category === activeCat);
+  $("presetGrid").innerHTML = filtered.map(p => `
+    <button class="preset-card ${selectedPresetId === p.id ? "selected" : ""}" onclick="applyPreset('${p.id}')">
+      <div class="preset-name">${lang === "zh" ? p.labelZh : p.label}</div>
+      <div class="preset-meta">${p.defaultBpm} BPM · ${p.defaultDurationSecs}s · ${p.instrumental ? "Inst" : "Vocal"}</div>
+    </button>
+  `).join("");
+}
+
+function applyPreset(id) {
+  const p = presets.find(x => x.id === id);
+  if (!p) return;
+  selectedPresetId = p.id;
+  $("captionInput").value = p.caption;
+  $("bpmInput").value = String(p.defaultBpm);
+  setDuration(p.defaultDurationSecs);
+  if (p.instrumental) $("lyricsInput").value = "[Instrumental]";
+  $("saveTitleInput").value = lang === "zh" ? p.labelZh : p.label;
+  renderPresets();
+  updateCliPreview();
+}
+
+function resetStageUI() {
+  ["pillPlan", "pillAbc", "pillMusic"].forEach(id => {
+    $(id).classList.remove("active", "done");
+  });
+  $("progressFill").style.width = "0%";
+  $("mTtfa").textContent = "—";
+  $("mTokens").textContent = "0";
+  $("mFrames").textContent = "0";
+  $("mElapsed").textContent = "—";
+  $("planBox").classList.add("hidden");
+  $("abcPre").classList.add("hidden");
+  $("planTags").innerHTML = "";
+  $("planCaption").textContent = "";
+}
+
+async function startCompose() {
+  const caption = $("captionInput").value.trim();
+  if (!caption) { toast("Caption cannot be empty"); return; }
+
+  if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
+  resetStageUI();
+  $("composeBtn").disabled = true;
+  $("cancelBtn").classList.remove("hidden");
+  $("saveLibBtn").disabled = true;
+  $("downloadBtn").disabled = true;
+  $("stageMessage").textContent = lang === "zh" ? "正在提交至本地原生 Metal 引擎..." : "Submitting to native Metal engine...";
+
+  const payload = {
+    caption,
+    lyrics: $("lyricsInput").value,
+    duration: Number($("durationRange").value),
+    useAbc: $("abcCheck").checked,
+    mode: $("modeSelect").value
+  };
+  if ($("bpmInput").value) payload.bpm = Number($("bpmInput").value);
+  if ($("seedInput").value !== "") payload.seed = Number($("seedInput").value);
+
+  try {
+    const res = await fetch("/api/songs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    activeSessionId = data.sessionId;
+    subscribeSession(activeSessionId);
+  } catch (err) {
+    $("stageMessage").textContent = `Error: ${err.message}`;
+    $("composeBtn").disabled = false;
+    $("cancelBtn").classList.add("hidden");
+  }
+}
+
+function subscribeSession(sessionId) {
+  const es = new EventSource(`/api/songs/${encodeURIComponent(sessionId)}/events`);
+  activeEventSource = es;
+
+  es.onmessage = async (msg) => {
+    let ev;
+    try { ev = JSON.parse(msg.data); } catch { return; }
+
+    if (ev.type === "stageChanged") {
+      if (ev.stage === "plan") {
+        $("pillPlan").classList.add("active");
+        $("progressFill").style.width = "10%";
+      } else if (ev.stage === "abc") {
+        $("pillPlan").classList.replace("active", "done");
+        $("pillAbc").classList.add("active");
+        $("progressFill").style.width = "22%";
+      } else if (ev.stage === "music") {
+        $("pillPlan").classList.remove("active"); $("pillPlan").classList.add("done");
+        $("pillAbc").classList.remove("active"); $("pillAbc").classList.add("done");
+        $("pillMusic").classList.add("active");
+        $("progressFill").style.width = "35%";
+      }
+      $("stageMessage").textContent = `Stage: ${ev.stage}`;
+    } else if (ev.type === "planReady") {
+      $("pillPlan").classList.remove("active"); $("pillPlan").classList.add("done");
+      $("planBox").classList.remove("hidden");
+      const tags = [];
+      if (ev.bpm) tags.push(`${ev.bpm} BPM`);
+      if (ev.keyscale) tags.push(ev.keyscale);
+      if (ev.timesignature) tags.push(`${ev.timesignature}/4`);
+      if (ev.language) tags.push(`lang:${ev.language}`);
+      tags.push(`${ev.durationSecs}s`);
+      $("planTags").innerHTML = tags.map(x => `<span class="plan-tag">${x}</span>`).join("");
+      $("planCaption").textContent = ev.caption || "";
+    } else if (ev.type === "abcReady" && ev.abc) {
+      $("abcPre").textContent = ev.abc;
+      $("abcPre").classList.remove("hidden");
+    } else if (ev.type === "progress") {
+      $("mTokens").textContent = `${ev.generatedTokens}/${ev.targetTokens}`;
+      $("mFrames").textContent = String(ev.decodedFrames);
+      const frac = ev.targetTokens > 0 ? Math.min(1, (ev.generatedTokens + ev.decodedFrames) / (ev.targetTokens * 2)) : 0.5;
+      $("progressFill").style.width = `${Math.round(35 + frac * 60)}%`;
+    } else if (ev.type === "completed") {
+      es.close(); activeEventSource = null;
+      ["pillPlan", "pillAbc", "pillMusic"].forEach(id => {
+        $(id).classList.remove("active"); $(id).classList.add("done");
+      });
+      $("progressFill").style.width = "100%";
+      $("mTtfa").textContent = `${ev.ttfaMs} ms`;
+      $("mElapsed").textContent = `${(ev.elapsedMs / 1000).toFixed(2)}s`;
+      $("wavSize").textContent = `${fmtBytes(ev.wavBytes)} · ${fmtTime(ev.durationSecs)}`;
+      $("stageMessage").textContent = lang === "zh" ? "母带处理完成，已就绪播放。" : "Mastered and ready to play.";
+      $("composeBtn").disabled = false;
+      $("cancelBtn").classList.add("hidden");
+      $("saveLibBtn").disabled = false;
+      $("downloadBtn").disabled = false;
+      await loadAudioIntoPlayer(`/api/songs/${encodeURIComponent(sessionId)}/audio.wav`);
+      fetchHealth();
+    } else if (ev.type === "cancelled") {
+      es.close(); activeEventSource = null;
+      $("stageMessage").textContent = t("cancelled");
+      $("composeBtn").disabled = false;
+      $("cancelBtn").classList.add("hidden");
+    } else if (ev.type === "failed") {
+      es.close(); activeEventSource = null;
+      $("stageMessage").textContent = `Error: ${ev.message}`;
+      $("composeBtn").disabled = false;
+      $("cancelBtn").classList.add("hidden");
+    }
+  };
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED) {
+      $("composeBtn").disabled = false;
+      $("cancelBtn").classList.add("hidden");
+    }
+  };
+}
+
+async function cancelActive() {
+  if (!activeSessionId) return;
+  await fetch(`/api/songs/${encodeURIComponent(activeSessionId)}/cancel`, { method: "POST" });
+}
+
+async function loadAudioIntoPlayer(url) {
+  currentWavUrl = url;
+  audioEl.src = url;
+  $("playBtn").disabled = false;
+  try {
+    const resp = await fetch(url);
+    const buf = await resp.arrayBuffer();
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    const decoded = await ac.decodeAudioData(buf);
+    const ch = decoded.getChannelData(0);
+    const bars = 140;
+    const step = Math.max(1, Math.floor(ch.length / bars));
+    const peaks = [];
+    let maxP = 1e-4;
+    for (let i = 0; i < bars; i++) {
+      let peak = 0;
+      const start = i * step;
+      const end = Math.min(ch.length, start + step);
+      for (let j = start; j < end; j++) {
+        const a = Math.abs(ch[j]);
+        if (a > peak) peak = a;
+      }
+      peaks.push(peak);
+      if (peak > maxP) maxP = peak;
+    }
+    wavePeaks = peaks.map(v => v / maxP);
+    ac.close();
+    drawWaveform(0);
+  } catch {
+    wavePeaks = null;
+    drawWaveform(0);
+  }
+}
+
+function drawWaveform(progress) {
+  const w = canvas.width, h = canvas.height;
+  ctx2d.clearRect(0, 0, w, h);
+  const bars = wavePeaks ? wavePeaks.length : 100;
+  const barW = w / bars;
+  const mid = h / 2;
+  for (let i = 0; i < bars; i++) {
+    const amp = wavePeaks ? Math.max(0.06, wavePeaks[i]) : 0.1;
+    const bh = amp * (h * 0.82);
+    const x = i * barW + 1.5;
+    const bw = Math.max(2, barW - 3);
+    const played = (i / bars) <= progress;
+    ctx2d.fillStyle = played ? "#c96442" : "#d8d1c4";
+    ctx2d.beginPath();
+    ctx2d.roundRect(x, mid - bh / 2, bw, bh, 3);
+    ctx2d.fill();
+  }
+}
+
+function togglePlay() {
+  if (!currentWavUrl) return;
+  if (audioEl.paused) { audioEl.play(); } else { audioEl.pause(); }
+}
+
+audioEl.addEventListener("play", () => { $("playBtn").textContent = "❚❚ Pause"; });
+audioEl.addEventListener("pause", () => { $("playBtn").textContent = "▶ Play"; });
+audioEl.addEventListener("timeupdate", () => {
+  const d = audioEl.duration || 0;
+  const c = audioEl.currentTime || 0;
+  $("timecode").textContent = `${fmtTime(c)} / ${fmtTime(d)}`;
+  drawWaveform(d > 0 ? c / d : 0);
+});
+canvas.addEventListener("click", (e) => {
+  if (!audioEl.duration) return;
+  const rect = canvas.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  audioEl.currentTime = ratio * audioEl.duration;
+});
+
+function downloadCurrentWav() {
+  if (!currentWavUrl) return;
+  const a = document.createElement("a");
+  a.href = currentWavUrl;
+  a.download = `${activeSessionId || "acemusic"}.wav`;
+  a.click();
+}
+
+async function saveCurrentToLibrary() {
+  if (!activeSessionId) return;
+  const title = $("saveTitleInput").value.trim() || $("captionInput").value.trim().slice(0, 48) || "Untitled Track";
+  const res = await fetch(`/api/songs/${encodeURIComponent(activeSessionId)}/save`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title, preset: selectedPresetId })
+  });
+  if (res.ok) {
+    toast(t("savedOk"));
+    fetchLibrary();
+  } else {
+    const err = await res.json().catch(() => ({}));
+    toast(err.error || "Save failed");
+  }
+}
+
+async function fetchLibrary() {
+  try {
+    const res = await fetch("/api/library");
+    if (!res.ok) return;
+    libraryItems = await res.json();
+    $("libCount").textContent = String(libraryItems.length);
+    renderLibrary();
+  } catch {}
+}
+
+function renderLibrary() {
+  const q = ($("libSearch")?.value || "").trim().toLowerCase();
+  const filtered = libraryItems.filter(it =>
+    !q ||
+    it.title.toLowerCase().includes(q) ||
+    it.caption.toLowerCase().includes(q) ||
+    (it.preset || "").toLowerCase().includes(q)
+  );
+  if (!filtered.length) {
+    $("libList").innerHTML = `<div class="muted" style="padding:20px 4px;">${t("emptyLib")}</div>`;
+    return;
+  }
+  $("libList").innerHTML = filtered.map(it => {
+    const tags = [
+      it.bpm ? `${it.bpm} BPM` : null,
+      it.keyscale || null,
+      `${fmtTime(it.durationSecs)}`,
+      fmtBytes(it.wavBytes),
+      it.seed != null ? `seed:${it.seed}` : null
+    ].filter(Boolean);
+    return `
+      <div class="lib-item">
+        <div class="lib-head">
+          <div>
+            <div class="lib-title">${escapeHtml(it.title)}</div>
+            <div class="plan-tags" style="margin-top:4px;margin-bottom:0;">
+              ${tags.map(x => `<span class="plan-tag">${escapeHtml(x)}</span>`).join("")}
+            </div>
+          </div>
+          <div class="lib-actions">
+            <button class="btn-secondary" onclick="remixLibraryItem('${it.id}')">${t("remix")}</button>
+            <a class="btn-secondary" href="/api/library/${encodeURIComponent(it.id)}/audio.wav" download="${it.id}.wav">${t("dl")}</a>
+            <button class="btn-danger" onclick="deleteLibraryItem('${it.id}')">${t("del")}</button>
+          </div>
+        </div>
+        <div class="muted">${escapeHtml(it.caption)}</div>
+        <audio class="inline-audio" controls preload="none" src="/api/library/${encodeURIComponent(it.id)}/audio.wav"></audio>
+      </div>
+    `;
+  }).join("");
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+}
+
+function remixLibraryItem(id) {
+  const it = libraryItems.find(x => x.id === id);
+  if (!it) return;
+  selectedPresetId = it.preset || null;
+  $("captionInput").value = it.caption;
+  $("lyricsInput").value = it.lyrics || "[Instrumental]";
+  if (it.bpm) $("bpmInput").value = String(it.bpm);
+  setDuration(Math.max(15, Math.min(600, Math.round(it.durationSecs || 60))));
+  if (it.seed != null) $("seedInput").value = String(it.seed);
+  $("saveTitleInput").value = `${it.title} (Remix)`;
+  renderPresets();
+  updateCliPreview();
+  switchTab("studio");
+}
+
+async function deleteLibraryItem(id) {
+  const res = await fetch(`/api/library/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (res.ok) fetchLibrary();
+}
+
+async function fetchHealth() {
+  try {
+    const res = await fetch("/health");
+    const h = await res.json();
+    const dot = $("statusDot");
+    dot.className = "dot " + (h.modelLoaded ? "ok" : "warn");
+    const loadedLabel = h.modelLoaded ? "Metal Ready" : "Idle (Auto-Reload)";
+    $("statusText").textContent = `${h.gpu} · ${h.backend} · ${loadedLabel}`;
+    $("libPathHint").textContent = h.libraryDir;
+    $("footerHealth").textContent = `v${h.version} · PID ${h.pid} · ${h.runtimeMode} · up ${h.uptimeSecs}s · req ${h.totalRequests}`;
+  } catch {
+    $("statusDot").className = "dot err";
+    $("statusText").textContent = "Server unreachable";
+  }
+}
+
+["captionInput", "lyricsInput", "bpmInput", "seedInput", "modeSelect", "abcCheck"].forEach(id => {
+  $(id).addEventListener("input", updateCliPreview);
+  $(id).addEventListener("change", updateCliPreview);
+});
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !$("composeBtn").disabled) {
+    startCompose();
+  }
+});
+
+(async function init() {
+  drawWaveform(0);
+  await fetchHealth();
+  setInterval(fetchHealth, 15000);
+  try {
+    const res = await fetch("/api/presets");
+    presets = await res.json();
+  } catch {}
+  renderCategories();
+  renderPresets();
+  if (presets.length) applyPreset(presets[0].id);
+  fetchLibrary();
+})();
+</script>
+</body>
+</html>

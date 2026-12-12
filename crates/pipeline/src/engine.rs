@@ -142,6 +142,18 @@ pub trait GenerationBackend: Send + Sync {
     /// Short backend name reported in `/api/hardware` and diagnostics.
     fn backend_name(&self) -> &'static str;
 
+    /// Whether model weights are currently resident in Apple Metal unified memory.
+    fn is_loaded(&self) -> bool {
+        true
+    }
+
+    /// Unloads resident Metal weight buffers when idle to reclaim unified memory. Returns `true`
+    /// if weights were resident and have been unloaded. Subsequent calls to `generate` reload
+    /// automatically.
+    fn unload_models(&self) -> bool {
+        false
+    }
+
     /// Executes a full song generation, checking `cancel` frequently and streaming [`SessionEvent`]
     /// updates via `on_event`.
     ///
@@ -690,6 +702,19 @@ impl MetalMusicEngine {
 impl GenerationBackend for MetalMusicEngine {
     fn backend_name(&self) -> &'static str {
         "metal-native"
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.resident
+            .try_lock()
+            .map_or(true, |guard| guard.is_some())
+    }
+
+    fn unload_models(&self) -> bool {
+        if let Ok(mut guard) = self.resident.try_lock() {
+            return guard.take().is_some();
+        }
+        false
     }
 
     fn generate(

@@ -18,7 +18,7 @@ use std::{
     },
 };
 
-use ace_music_rs_core::GenerationRequest;
+use ace_music_rs_core::{ExecutionMode, GenerationRequest};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -67,6 +67,33 @@ pub struct SessionSnapshot {
     pub session_id: String,
     /// Current lifecycle status.
     pub status: SessionStatus,
+    /// Original musical caption.
+    #[serde(default)]
+    pub caption: String,
+    /// Normalized or provided lyrics text.
+    #[serde(default)]
+    pub lyrics: String,
+    /// Scheduling mode used.
+    #[serde(default)]
+    pub mode: ExecutionMode,
+    /// RNG seed used (if pinned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
+    /// Planned or pinned BPM once completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bpm: Option<u16>,
+    /// Planned key/scale once completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyscale: Option<String>,
+    /// Planned time signature once completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timesignature: Option<String>,
+    /// Planned language code once completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Optional ABC symbolic score once completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abc: Option<String>,
     /// Audio duration in seconds once completed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<f32>,
@@ -110,6 +137,7 @@ pub struct MusicActorHandle {
     tx: mpsc::Sender<ActorCommand>,
     sessions: Arc<DashMap<String, SessionRecord>>,
     shutdown_flag: Arc<AtomicBool>,
+    backend: Arc<dyn GenerationBackend>,
     backend_name: &'static str,
 }
 
@@ -128,6 +156,18 @@ impl MusicActorHandle {
     #[must_use]
     pub const fn backend_name(&self) -> &'static str {
         self.backend_name
+    }
+
+    /// Whether the backend's Metal weights are currently resident in unified memory.
+    #[must_use]
+    pub fn is_model_loaded(&self) -> bool {
+        self.backend.is_loaded()
+    }
+
+    /// Unloads resident Metal weights when idle to reclaim unified memory.
+    #[must_use]
+    pub fn unload_models(&self) -> bool {
+        self.backend.unload_models()
     }
 
     /// Submits a validated [`GenerationRequest`] to the actor and immediately returns the new
@@ -233,9 +273,10 @@ impl MusicActor {
 
         let loop_sessions = Arc::clone(&sessions);
         let loop_shutdown = Arc::clone(&shutdown_flag);
+        let loop_backend = Arc::clone(&backend);
         let join = tokio::spawn(run_actor_loop(
             rx,
-            backend,
+            loop_backend,
             Arc::new(Semaphore::new(cap)),
             loop_sessions,
             loop_shutdown,
@@ -245,6 +286,7 @@ impl MusicActor {
             tx,
             sessions,
             shutdown_flag,
+            backend,
             backend_name,
         };
         Self { handle, join }
@@ -260,6 +302,29 @@ impl MusicActor {
     pub async fn stop(self) {
         self.handle.shutdown().await;
         let _ = self.join.await;
+    }
+}
+
+impl SessionSnapshot {
+    fn queued(session_id: String, request: &GenerationRequest) -> Self {
+        Self {
+            session_id,
+            status: SessionStatus::Queued,
+            caption: request.caption.as_str().to_owned(),
+            lyrics: request.lyrics.normalized(),
+            mode: request.mode,
+            seed: request.seed.map(|s| s.0),
+            bpm: request.bpm.map(ace_music_rs_core::Bpm::get),
+            keyscale: None,
+            timesignature: None,
+            language: None,
+            abc: None,
+            duration_secs: None,
+            wav_bytes: None,
+            ttfa_ms: None,
+            elapsed_ms: None,
+            error: None,
+        }
     }
 }
 
@@ -295,15 +360,7 @@ async fn run_actor_loop(
                         let (ev_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
 
                         let record = SessionRecord {
-                            snapshot: SessionSnapshot {
-                                session_id: session_id.clone(),
-                                status: SessionStatus::Queued,
-                                duration_secs: None,
-                                wav_bytes: None,
-                                ttfa_ms: None,
-                                elapsed_ms: None,
-                                error: None,
-                            },
+                            snapshot: SessionSnapshot::queued(session_id.clone(), &request),
                             cancel: Arc::clone(&cancel),
                             events: ev_tx.clone(),
                             history: Vec::with_capacity(32),
@@ -456,6 +513,14 @@ async fn execute_session(
             // race.
             if let Some(mut rec) = sessions.get_mut(&session_id) {
                 rec.snapshot.status = SessionStatus::Completed;
+                rec.snapshot.caption.clone_from(&output.plan.caption);
+                rec.snapshot.bpm = output.plan.bpm;
+                rec.snapshot.keyscale.clone_from(&output.plan.keyscale);
+                rec.snapshot
+                    .timesignature
+                    .clone_from(&output.plan.timesignature);
+                rec.snapshot.language.clone_from(&output.plan.language);
+                rec.snapshot.abc.clone_from(&output.abc);
                 rec.snapshot.duration_secs = Some(dur);
                 rec.snapshot.wav_bytes = Some(wav_len);
                 rec.snapshot.ttfa_ms = Some(output.ttfa_ms);

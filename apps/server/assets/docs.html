@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ACE Music — CLI, Daemon, HTTP API &amp; Motif Integration</title>
+<style>
+  :root {
+    --bg: #faf9f5; --surface: #ffffff; --surface-2: #f4f1ea;
+    --border: #e6e1d6; --text: #1f1d1a; --muted: #6f6a61;
+    --accent: #c96442; --accent-bg: #fbf1ec;
+    --serif: "Iowan Old Style", "Songti SC", Georgia, serif;
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 15px; line-height: 1.65;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 28px 24px 64px; }
+  header {
+    display: flex; justify-content: space-between; align-items: center;
+    padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 24px;
+  }
+  h1 { font-family: var(--serif); margin: 0; font-size: 24px; }
+  h2 { font-family: var(--serif); margin: 28px 0 10px; font-size: 19px; }
+  a { color: var(--accent); text-decoration: none; font-weight: 600; }
+  a:hover { text-decoration: underline; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 14px; padding: 18px 22px; margin-bottom: 16px;
+  }
+  pre {
+    background: #1f1d1a; color: #f6f1e7; padding: 14px 16px; border-radius: 10px;
+    font-family: var(--mono); font-size: 13px; overflow-x: auto; line-height: 1.5;
+  }
+  code { font-family: var(--mono); font-size: 0.92em; background: var(--surface-2); padding: 1px 5px; border-radius: 5px; }
+  pre code { background: none; padding: 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 700; }
+  .method { font-family: var(--mono); font-weight: 700; color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>ACE Music · CLI, Daemon &amp; Agent API</h1>
+      <div style="color:var(--muted);font-size:13px;">Zero-MLX Native Apple Metal 3/4 · Powered by <a href="https://acemusic.ai" target="_blank" rel="noopener">ACE Music</a></div>
+    </div>
+    <a href="/">← 返回 Studio 创作台</a>
+  </header>
+
+  <section class="card">
+    <h2>1. 后台 Daemon 与本地 Studio（推荐）</h2>
+    <p>启动持久化后台守护进程后，13 GB 模型常驻统一内存（默认闲置 30 分钟自动卸载、下次调用自动热重载），所有 CLI、Studio 与 Motif Agent 调用共享同一热实例，免去重复加载开销：</p>
+    <pre><code># 启动后台守护进程并打开本地 Studio (http://127.0.0.1:23765/)
+acemusic daemon start --models-dir ~/.acemusic/models/ACE-Music-V1-Flash
+acemusic daemon status
+acemusic daemon logs -f
+acemusic daemon stop
+
+# 或前台运行 Studio 并自动在浏览器打开
+acemusic serve --models-dir ~/.acemusic/models/ACE-Music-V1-Flash --open
+
+# 无权重体验 Studio / 联调接口
+acemusic serve --synthetic --open</code></pre>
+  </section>
+
+  <section class="card">
+    <h2>2. Motif 与多 Agent 调用约定（Machine-Readable CLI &amp; HTTP）</h2>
+    <p><code>acemusic compose</code> 会自动发现运行中的本地 daemon（<code>~/.acemusic/daemon.json</code>），若未运行则回退到本机直连 Metal 推理；传入 <code>--json</code> 时仅向 <code>stdout</code> 输出结构化 JSON，日志走 <code>stderr</code>，方便 <strong>Motif</strong> 或任意 Coding Agent 稳定解析：</p>
+    <pre><code># 为 Motif 科技解说视频生成 90 秒纯音乐配乐（复用热 daemon + 输出 JSON）
+acemusic compose \
+  --preset motif-tech \
+  --duration 90 \
+  --seed 42 \
+  -o videos/my-ep/build/zh/score.wav \
+  --json
+
+# 自由描述 + 歌词 + 保存到本地曲库 + 立即试听
+acemusic compose "Lush midnight synthpop with gated drums" \
+  --lyrics "[Verse]\nNeon rain on glass\n[Chorus]\nDriving till the dawn" \
+  --duration 120 --bpm 118 --save "Neon Drive" --play -o neon.wav
+
+# 列出内置配乐/风格预设（支持 --json）
+acemusic presets --json</code></pre>
+  </section>
+
+  <section class="card">
+    <h2>3. HTTP / SSE 接口清单</h2>
+    <table>
+      <thead><tr><th>Endpoint</th><th>用途</th></tr></thead>
+      <tbody>
+        <tr><td><span class="method">GET</span> <code>/</code></td><td>本地离线音乐创作 Studio WebUI</td></tr>
+        <tr><td><span class="method">GET</span> <code>/health</code></td><td>Daemon 运行状态、GPU 能力、权重是否驻留、闲置计时</td></tr>
+        <tr><td><span class="method">GET</span> <code>/api/presets</code></td><td>内置风格与 Motif 配乐预设列表</td></tr>
+        <tr><td><span class="method">POST</span> <code>/v1/compose</code></td><td><strong>Agent / Motif 同步合成接口</strong>：支持 <code>preset</code>/<code>caption</code>/<code>duration</code>/<code>saveTitle</code>，默认返回 JSON（含 <code>audioUrl</code> 与计划元数据），设置 <code>format: "wav"</code> 或 <code>Accept: audio/wav</code> 直接返回 24-bit 48 kHz WAV</td></tr>
+        <tr><td><span class="method">POST</span> <code>/api/songs</code></td><td>异步提交创作任务（<code>202 Accepted</code>），配合 SSE 获取实时三阶段进度</td></tr>
+        <tr><td><span class="method">GET</span> <code>/api/songs/{id}/events</code></td><td>SSE 实时事件流（<code>planReady</code> / <code>abcReady</code> / <code>progress</code> / <code>pcmChunk</code> / <code>completed</code>）</td></tr>
+        <tr><td><span class="method">POST</span> <code>/api/songs/{id}/cancel</code></td><td>低延迟取消生成（<code>&lt; 500 ms</code>）</td></tr>
+        <tr><td><span class="method">GET</span> <code>/api/songs/{id}/audio.wav</code></td><td>零拷贝下载 <code>-16 LUFS</code> 24-bit 48 kHz 立体声母带 WAV</td></tr>
+        <tr><td><span class="method">POST</span> <code>/api/songs/{id}/save</code></td><td>将生成的作品持久化保存到 <code>~/.acemusic/library</code></td></tr>
+        <tr><td><span class="method">GET/DELETE</span> <code>/api/library/{id}</code></td><td>本地持久化曲库列表、元信息、音频流与删除</td></tr>
+      </tbody>
+    </table>
+  </section>
+</div>
+</body>
+</html>

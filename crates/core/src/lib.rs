@@ -3,7 +3,9 @@
 
 pub mod config;
 pub mod error;
+pub mod library;
 pub mod manifest;
+pub mod presets;
 pub mod types;
 
 pub use config::{
@@ -13,7 +15,9 @@ pub use config::{
     SAMPLES_PER_FRAME, SharedConfig, WINDOW_FRAMES,
 };
 pub use error::{CoreError, CoreResult};
+pub use library::{SaveSongInput, SavedSongMeta, SongLibrary, acemusic_home, validate_song_id};
 pub use manifest::{DecoderConfig, DitConfig, LoopBoundaryConfig, ModelManifest};
+pub use presets::{BUILTIN_PRESETS, MusicPreset, PresetItem, find_preset};
 pub use types::{
     Bpm, Caption, DurationSecs, ExecutionMode, GenerationRequest, LoopDepth, Lyrics, MusicToken,
     SamplingParams, Seed, Stage, WeightPrecision,

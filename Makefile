@@ -9,7 +9,10 @@ fmt:
 
 lint:
 	@cargo +nightly fmt --all -- --check
-	@cargo clippy --workspace --all-targets --all-features -- -D warnings
+	@cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::unwrap_used -W clippy::expect_used -W clippy::indexing_slicing -W clippy::panic
+
+doc:
+	@RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 test:
 	@cargo nextest run --workspace --all-features
@@ -19,7 +22,10 @@ audit:
 	@cargo audit
 	@cargo deny check
 
-ci: lint test audit
+ci: lint doc test audit
+
+install:
+	@cargo install --path apps/cli --force
 
 doc-backend:
 	@if command -v clade >/dev/null 2>&1 && clade auth status --json 2>/dev/null | grep -q '"origin"'; then \
@@ -58,12 +64,15 @@ update-submodule:
 	@git submodule update --init --recursive --remote
 
 probe:
-	@cargo run -p acemusic-cli -- hardware
+	@cargo run -p acemusic-cli --bin acemusic -- info
+
+studio-synthetic:
+	@cargo run -p acemusic-cli --bin acemusic -- serve --synthetic --open
 
 serve-synthetic:
-	@cargo run -p ace-music-rs-server -- --synthetic
+	@cargo run -p acemusic-cli --bin acemusic -- serve --synthetic
 
 test-real-checkpoint:
 	@cargo test --release -p ace-music-pipeline --test real_checkpoint -- --ignored --nocapture
 
-.PHONY: build check fmt lint test audit ci doc-backend check-agent-sync release update-submodule probe serve-synthetic test-real-checkpoint
+.PHONY: build check fmt lint doc test audit ci install doc-backend check-agent-sync release update-submodule probe studio-synthetic serve-synthetic test-real-checkpoint
