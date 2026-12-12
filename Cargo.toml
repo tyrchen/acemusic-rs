@@ -7,6 +7,7 @@ members = [
     "crates/dit",
     "crates/pipeline",
     "apps/server",
+    "apps/cli",
 ]
 resolver = "3"
 
@@ -23,6 +24,8 @@ readme = "README.md"
 [workspace.dependencies]
 anyhow = "1.0.105"
 arc-swap = "1.8.2"
+axum = "0.8.9"
+clap = { version = "4.6.10", features = ["derive", "env"] }
 config = { version = "0.15.22", default-features = false, features = ["yaml"] }
 dashmap = "6.1.0"
 dispatch2 = "0.3.1"
@@ -45,7 +48,8 @@ serde_json = "1.0.149"
 tempfile = "3.27.0"
 thiserror = "2.0.18"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 typed-builder = "0.24.0"
@@ -58,6 +62,7 @@ ace-music-lm = { path = "crates/lm" }
 ace-music-metal-runtime = { path = "crates/metal-runtime" }
 ace-music-pipeline = { path = "crates/pipeline" }
 ace-music-rs-core = { path = "crates/core" }
+ace-music-rs-server = { path = "apps/server" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

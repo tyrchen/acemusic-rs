@@ -57,4 +57,13 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+probe:
+	@cargo run -p acemusic-cli -- hardware
+
+serve-synthetic:
+	@cargo run -p ace-music-rs-server -- --synthetic
+
+test-real-checkpoint:
+	@cargo test --release -p ace-music-pipeline --test real_checkpoint -- --ignored --nocapture
+
+.PHONY: build check fmt lint test audit ci doc-backend check-agent-sync release update-submodule probe serve-synthetic test-real-checkpoint
