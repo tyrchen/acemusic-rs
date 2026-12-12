@@ -2,13 +2,15 @@
 
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
-use ace_music_pipeline::{MusicActorHandle, PipelineError, SessionEvent, SessionSnapshot};
+use ace_music_pipeline::{
+    MusicActorHandle, PipelineError, SessionEvent, SessionSnapshot, SessionStatus,
+};
 use ace_music_rs_core::{
-    ATTRIBUTION_TEXT, ATTRIBUTION_URL, ExecutionMode, GenerationRequest, VERSION,
+    ATTRIBUTION_TEXT, ATTRIBUTION_URL, ExecutionMode, GenerationRequest, SAMPLE_RATE, VERSION,
 };
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{
@@ -18,13 +20,29 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 use validator::Validate as _;
 
 /// Hard HTTP request body cap (256 KiB, `AGENTS.md § Resource Limits & DoS`).
 pub const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+/// Maximum concurrent SSE stream connections permitted before returning `429 Too Many Requests`.
+pub const MAX_CONCURRENT_SSE_STREAMS: usize = 64;
 /// Per-control-request timeout in seconds (`POST /api/songs`, `POST /cancel`).
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct SharedWav(Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedWav {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+#[derive(Clone)]
+struct RouterState {
+    app: Arc<AppState>,
+    sse_limiter: Arc<Semaphore>,
+}
 
 /// Hardware summary exposed by `GET /api/hardware`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,8 +167,13 @@ fn validate_session_id(id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Builds the complete local HTTP/SSE Axum [`Router`] with strict 256 KiB body cap.
+/// Builds the complete local HTTP/SSE Axum [`Router`] with strict 256 KiB body cap and bounded SSE
+/// concurrency.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let router_state = RouterState {
+        app: state,
+        sse_limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_SSE_STREAMS)),
+    };
     Router::new()
         .route("/api/identity", get(get_identity))
         .route("/api/hardware", get(get_hardware))
@@ -160,33 +183,33 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/songs/{id}/cancel", post(post_song_cancel))
         .route("/api/songs/{id}/audio.wav", get(get_song_wav))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-        .with_state(state)
+        .with_state(router_state)
 }
 
-async fn get_identity(State(state): State<Arc<AppState>>) -> Json<IdentityInfo> {
+async fn get_identity(State(state): State<RouterState>) -> Json<IdentityInfo> {
     Json(IdentityInfo {
         service: "ace-music-rs".to_owned(),
         version: VERSION.to_owned(),
         attribution: ATTRIBUTION_TEXT.to_owned(),
         attribution_url: ATTRIBUTION_URL.to_owned(),
-        backend: state.actor.backend_name().to_owned(),
-        mode: state.default_mode,
+        backend: state.app.actor.backend_name().to_owned(),
+        mode: state.app.default_mode,
     })
 }
 
-async fn get_hardware(State(state): State<Arc<AppState>>) -> Json<HardwareInfo> {
-    Json(state.hardware.clone())
+async fn get_hardware(State(state): State<RouterState>) -> Json<HardwareInfo> {
+    Json(state.app.hardware.clone())
 }
 
 async fn post_song(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RouterState>,
     Json(request): Json<GenerationRequest>,
 ) -> Result<(StatusCode, Json<SubmitResponse>), ApiError> {
     request
         .validate()
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("validation failed: {e}")))?;
 
-    let session_id = tokio::time::timeout(CONTROL_TIMEOUT, state.actor.submit(request))
+    let session_id = tokio::time::timeout(CONTROL_TIMEOUT, state.app.actor.submit(request))
         .await
         .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "submit timed out"))??;
 
@@ -200,23 +223,23 @@ async fn post_song(
 }
 
 async fn get_song(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RouterState>,
     Path(id): Path<String>,
 ) -> Result<Json<SessionSnapshot>, ApiError> {
     validate_session_id(&id)?;
-    let snap = state
-        .actor
-        .snapshot(&id)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, format!("session not found: {id}")))?;
+    let snap =
+        state.app.actor.snapshot(&id).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, format!("session not found: {id}"))
+        })?;
     Ok(Json(snap))
 }
 
 async fn post_song_cancel(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RouterState>,
     Path(id): Path<String>,
 ) -> Result<Json<CancelResponse>, ApiError> {
     validate_session_id(&id)?;
-    tokio::time::timeout(CONTROL_TIMEOUT, state.actor.cancel(&id))
+    tokio::time::timeout(CONTROL_TIMEOUT, state.app.actor.cancel(&id))
         .await
         .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "cancel timed out"))??;
     Ok(Json(CancelResponse {
@@ -226,16 +249,17 @@ async fn post_song_cancel(
 }
 
 async fn get_song_wav(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RouterState>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     validate_session_id(&id)?;
-    let wav = state.actor.wav_bytes(&id)?;
+    let wav = state.app.actor.wav_bytes(&id)?;
     let disposition = format!("attachment; filename=\"{id}.wav\"");
     let disp_val = HeaderValue::from_str(&disposition)
         .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid header"))?;
 
-    let mut resp = Response::new(Body::from((*wav).clone()));
+    // Zero-copy shared bytes body (avoids cloning 50–173 MiB WAV payloads per GET).
+    let mut resp = Response::new(Body::from(Bytes::from_owner(SharedWav(wav))));
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
     resp.headers_mut()
@@ -250,25 +274,71 @@ fn is_terminal(ev: &SessionEvent) -> bool {
     )
 }
 
+fn terminal_event_from_snapshot(snap: &SessionSnapshot) -> Option<SessionEvent> {
+    match snap.status {
+        SessionStatus::Completed => {
+            let duration_secs = snap.duration_secs.unwrap_or(0.0);
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                clippy::cast_precision_loss
+            )]
+            let total_samples = (duration_secs * (SAMPLE_RATE as f32)).round().max(0.0) as usize;
+            Some(SessionEvent::Completed {
+                total_samples,
+                duration_secs,
+                wav_bytes: snap.wav_bytes.unwrap_or(0),
+                ttfa_ms: snap.ttfa_ms.unwrap_or(0),
+                elapsed_ms: snap.elapsed_ms.unwrap_or(0),
+            })
+        }
+        SessionStatus::Cancelled => Some(SessionEvent::Cancelled),
+        SessionStatus::Failed => Some(SessionEvent::Failed {
+            message: snap
+                .error
+                .clone()
+                .unwrap_or_else(|| "generation failed".to_owned()),
+        }),
+        SessionStatus::Queued | SessionStatus::Running => None,
+    }
+}
+
 fn serialize_sse_event(ev: &SessionEvent) -> Event {
     let payload = serde_json::to_string(ev).unwrap_or_else(|_| "{}".to_owned());
     Event::default().data(payload)
 }
 
 async fn get_song_events(
-    State(state): State<Arc<AppState>>,
+    State(state): State<RouterState>,
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_session_id(&id)?;
-    let (replayed, mut rx) = state.actor.subscribe(&id)?;
+    let permit = Arc::clone(&state.sse_limiter)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many concurrent SSE streams",
+            )
+        })?;
+    let (replayed, mut rx) = state.app.actor.subscribe(&id)?;
+    let actor = state.app.actor.clone();
     let (tx, stream_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
 
     tokio::spawn(async move {
+        let _sse_permit = permit;
         for ev in replayed {
             let terminal = is_terminal(&ev);
             if tx.send(Ok(serialize_sse_event(&ev))).await.is_err() || terminal {
                 return;
             }
+        }
+        // Handle late subscriber if terminal status was already recorded.
+        if let Some(snap) = actor.snapshot(&id)
+            && let Some(term) = terminal_event_from_snapshot(&snap)
+        {
+            let _ = tx.send(Ok(serialize_sse_event(&term))).await;
+            return;
         }
         loop {
             match rx.recv().await {
@@ -279,7 +349,15 @@ async fn get_song_events(
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Recover cleanly if a terminal event fell out of the broadcast ring.
+                    if let Some(snap) = actor.snapshot(&id)
+                        && let Some(term) = terminal_event_from_snapshot(&snap)
+                    {
+                        let _ = tx.send(Ok(serialize_sse_event(&term))).await;
+                        break;
+                    }
+                }
             }
         }
     });
@@ -420,22 +498,15 @@ mod tests {
             "sse={sse_text}"
         );
 
-        // Wait briefly for snapshot WAV readiness after SSE Completed
-        let mut wav_bytes = Vec::new();
-        for _ in 0..40 {
-            let (wav_st, body) = raw_http(
-                addr,
-                "GET",
-                &format!("/api/songs/{session_id}/audio.wav"),
-                None,
-            )
-            .await?;
-            if wav_st == 200 {
-                wav_bytes = body;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // WAV MUST be immediately fetchable with 200 OK (zero race) right after SSE Completed!
+        let (wav_st, wav_bytes) = raw_http(
+            addr,
+            "GET",
+            &format!("/api/songs/{session_id}/audio.wav"),
+            None,
+        )
+        .await?;
+        assert_eq!(wav_st, 200);
         assert_eq!(wav_bytes.get(..4), Some(b"RIFF".as_slice()));
         assert_eq!(wav_bytes.get(8..12), Some(b"WAVE".as_slice()));
 

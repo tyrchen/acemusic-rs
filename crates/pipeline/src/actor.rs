@@ -33,6 +33,11 @@ use crate::{
 
 /// Maximum completed sessions retained in memory before FIFO eviction.
 pub const DEFAULT_MAX_RETAINED_SESSIONS: usize = 32;
+/// Maximum total WAV bytes retained across completed sessions (512 MiB).
+pub const DEFAULT_MAX_RETAINED_WAV_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum queued + actively running sessions permitted before returning `CapacityExceeded` (HTTP
+/// 429).
+pub const MAX_QUEUED_SESSIONS: usize = 64;
 /// Bounded broadcast channel capacity per session for SSE subscribers.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 /// Bounded actor command channel capacity.
@@ -278,6 +283,12 @@ async fn run_actor_loop(
                             let _ = reply.send(Err(PipelineError::ActorClosed));
                             continue;
                         }
+                        if active_tasks.len() >= MAX_QUEUED_SESSIONS {
+                            let _ = reply.send(Err(PipelineError::CapacityExceeded(format!(
+                                "too many queued or active sessions (limit {MAX_QUEUED_SESSIONS})"
+                            ))));
+                            continue;
+                        }
                         let seq = next_id.fetch_add(1, Ordering::Relaxed);
                         let session_id = format!("song-{seq:06}");
                         let cancel = Arc::new(AtomicBool::new(false));
@@ -344,6 +355,7 @@ async fn run_actor_loop(
                 if let Err(err) = res {
                     tracing::error!(error = %err, "generation worker task panicked");
                 }
+                evict_completed_sessions(&sessions, &mut retention_order);
             }
             else => break,
         }
@@ -361,21 +373,31 @@ fn evict_completed_sessions(
     sessions: &DashMap<String, SessionRecord>,
     order: &mut VecDeque<String>,
 ) {
-    while order.len() > DEFAULT_MAX_RETAINED_SESSIONS {
-        let Some(oldest) = order.front().cloned() else {
+    let total_wav_bytes = |map: &DashMap<String, SessionRecord>| -> usize {
+        map.iter()
+            .map(|r| r.wav_bytes.as_ref().map_or(0, |b| b.len()))
+            .fold(0usize, usize::saturating_add)
+    };
+
+    while order.len() > DEFAULT_MAX_RETAINED_SESSIONS
+        || total_wav_bytes(sessions) > DEFAULT_MAX_RETAINED_WAV_BYTES
+    {
+        // Scan for the oldest terminal session so an in-flight job at the head never stalls
+        // eviction of newer completed WAV buffers.
+        let pos = order.iter().position(|id| {
+            sessions.get(id).is_none_or(|rec| {
+                matches!(
+                    rec.snapshot.status,
+                    SessionStatus::Completed | SessionStatus::Cancelled | SessionStatus::Failed
+                )
+            })
+        });
+        let Some(idx) = pos else {
             break;
         };
-        let is_terminal = sessions.get(&oldest).is_none_or(|rec| {
-            matches!(
-                rec.snapshot.status,
-                SessionStatus::Completed | SessionStatus::Cancelled | SessionStatus::Failed
-            )
-        });
-        if !is_terminal {
-            break;
+        if let Some(evicted_id) = order.remove(idx) {
+            let _ = sessions.remove(&evicted_id);
         }
-        let _ = order.pop_front();
-        let _ = sessions.remove(&oldest);
     }
 }
 
@@ -417,10 +439,21 @@ async fn execute_session(
 
     match result {
         Ok(Ok(output)) => {
+            let total_samples = output.mastered_pcm.left.len();
             #[allow(clippy::cast_precision_loss)]
-            let dur = (output.mastered_pcm.left.len() as f32) / 48_000.0;
+            let dur = (total_samples as f32) / 48_000.0;
             let wav_len = output.wav_bytes.len();
             let wav_arc = Arc::new(output.wav_bytes);
+            let completed_event = SessionEvent::Completed {
+                total_samples,
+                duration_secs: dur,
+                wav_bytes: wav_len,
+                ttfa_ms: output.ttfa_ms,
+                elapsed_ms: output.elapsed_ms,
+            };
+            // Publish snapshot + WAV + Completed event atomically under the same shard lock so
+            // any SSE client receiving `Completed` can immediately fetch `/audio.wav` with zero
+            // race.
             if let Some(mut rec) = sessions.get_mut(&session_id) {
                 rec.snapshot.status = SessionStatus::Completed;
                 rec.snapshot.duration_secs = Some(dur);
@@ -428,6 +461,8 @@ async fn execute_session(
                 rec.snapshot.ttfa_ms = Some(output.ttfa_ms);
                 rec.snapshot.elapsed_ms = Some(output.elapsed_ms);
                 rec.wav_bytes = Some(wav_arc);
+                push_history_bounded(&mut rec.history, completed_event.clone());
+                let _ = ev_tx.send(completed_event);
             }
         }
         Ok(Err(PipelineError::Cancelled)) => {
@@ -439,13 +474,10 @@ async fn execute_session(
             if let Some(mut rec) = sessions.get_mut(&session_id) {
                 rec.snapshot.status = SessionStatus::Failed;
                 rec.snapshot.error = Some(msg.clone());
+                let ev = SessionEvent::Failed { message: msg };
+                push_history_bounded(&mut rec.history, ev.clone());
+                let _ = ev_tx.send(ev);
             }
-            record_and_broadcast(
-                &sessions,
-                &session_id,
-                &ev_tx,
-                SessionEvent::Failed { message: msg },
-            );
         }
         Err(join_err) => {
             let msg = format!("blocking worker panicked: {join_err}");
@@ -453,15 +485,28 @@ async fn execute_session(
             if let Some(mut rec) = sessions.get_mut(&session_id) {
                 rec.snapshot.status = SessionStatus::Failed;
                 rec.snapshot.error = Some(msg.clone());
+                let ev = SessionEvent::Failed { message: msg };
+                push_history_bounded(&mut rec.history, ev.clone());
+                let _ = ev_tx.send(ev);
             }
-            record_and_broadcast(
-                &sessions,
-                &session_id,
-                &ev_tx,
-                SessionEvent::Failed { message: msg },
-            );
         }
     }
+}
+
+fn push_history_bounded(history: &mut Vec<SessionEvent>, event: SessionEvent) {
+    if history.len() >= EVENT_CHANNEL_CAPACITY {
+        // Evict the oldest intermediate Progress event so lifecycle/terminal events are NEVER lost
+        // on 5–10 minute songs.
+        if let Some(pos) = history
+            .iter()
+            .position(|ev| matches!(ev, SessionEvent::Progress { .. }))
+        {
+            history.remove(pos);
+        } else {
+            history.remove(0);
+        }
+    }
+    history.push(event);
 }
 
 fn record_and_broadcast(
@@ -471,9 +516,7 @@ fn record_and_broadcast(
     event: SessionEvent,
 ) {
     if let Some(mut rec) = sessions.get_mut(session_id) {
-        if rec.history.len() < EVENT_CHANNEL_CAPACITY {
-            rec.history.push(event.clone());
-        }
+        push_history_bounded(&mut rec.history, event.clone());
         let _ = ev_tx.send(event);
     }
 }
@@ -485,8 +528,9 @@ fn mark_cancelled(
 ) {
     if let Some(mut rec) = sessions.get_mut(session_id) {
         rec.snapshot.status = SessionStatus::Cancelled;
+        push_history_bounded(&mut rec.history, SessionEvent::Cancelled);
+        let _ = ev_tx.send(SessionEvent::Cancelled);
     }
-    record_and_broadcast(sessions, session_id, ev_tx, SessionEvent::Cancelled);
 }
 
 #[cfg(test)]
@@ -583,21 +627,15 @@ mod tests {
 
         drop(inspect);
 
-        // Wait briefly for snapshot update after Completed broadcast.
-        for _ in 0..50 {
-            if handle
-                .snapshot(&sid)
-                .is_some_and(|s| s.status == SessionStatus::Completed)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-
+        // WAV and Completed snapshot MUST be immediately visible with zero race after `Completed`.
         assert!(done);
         assert!(saw_plan);
         assert!(saw_abc);
         assert!(pcm_chunks >= 1);
+        assert_eq!(
+            handle.snapshot(&sid).map(|s| s.status),
+            Some(SessionStatus::Completed)
+        );
 
         let wav = handle.wav_bytes(&sid)?;
         assert_eq!(wav.get(..4), Some(b"RIFF".as_slice()));

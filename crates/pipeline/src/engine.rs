@@ -17,9 +17,9 @@ use ace_music_dit::{
 use ace_music_lm::{
     DeterministicRng, LmState, LoopedQwen35Config, LoopedQwen35Model, MAX_ABC_TOKENS,
     MAX_PLAN_RETRIES, MAX_PLAN_TOKENS, PlanMetadata, PlanOverrides, VocabLayout,
-    apply_stage_vocab_mask, apply_window_repetition_penalty, build_chat_prompt,
-    build_music_stage_prefix, build_plan_prefix, completed_abc_prefix, parse_plan_yaml,
-    plan_retry_seed, sample_from_logits,
+    apply_plan_overrides, apply_stage_vocab_mask, apply_window_repetition_penalty,
+    build_chat_prompt, build_music_stage_prefix, build_plan_prefix, completed_abc_prefix,
+    parse_plan_yaml, plan_retry_seed, sample_from_logits,
 };
 use ace_music_metal_runtime::{MetalContext, SafetensorsReader};
 use ace_music_rs_core::{
@@ -173,6 +173,11 @@ pub fn master_and_encode_wav(raw_pcm: &StereoPcm) -> PipelineResult<(StereoPcm, 
     ))
 }
 
+/// Maximum prompt tokens fed to the `DiT` `prompt_encoder` (`acemusic/backend/mlx/dit.py:269`).
+const MAX_DIT_PROMPT_TOKENS: usize = 512;
+/// Maximum lyrics tokens fed to the `DiT` `lyrics_encoder` (`acemusic/backend/mlx/dit.py:275`).
+const MAX_DIT_LYRIC_TOKENS: usize = 2_048;
+
 fn check_cancel(cancel: &AtomicBool) -> PipelineResult<()> {
     if cancel.load(Ordering::Relaxed) {
         Err(PipelineError::Cancelled)
@@ -297,6 +302,10 @@ impl MetalMusicEngine {
     ) -> PipelineResult<(LoopedQwen35Model, LmState)> {
         let lm_reader = SafetensorsReader::open(&manifest.lm_weights)?;
         let loop_reader = SafetensorsReader::open(&manifest.loop_weights)?;
+        let init_reader = match manifest.loop_initial_state.as_deref() {
+            Some(p) => Some(SafetensorsReader::open(p)?),
+            None => None,
+        };
         let cfg = LoopedQwen35Config::flash_2b(manifest.loop_depth);
         let ortho_eps = if manifest.loop_config.injection == "orthoinj" {
             manifest.loop_config.ortho_eps.or(Some(1e-6))
@@ -307,6 +316,7 @@ impl MetalMusicEngine {
             Arc::clone(ctx),
             &lm_reader,
             &loop_reader,
+            init_reader.as_ref(),
             cfg,
             manifest.resolved_precision,
             ortho_eps,
@@ -398,19 +408,27 @@ impl MetalMusicEngine {
             let prompt_ids = encode_text(&self.lm_tokenizer, &init_text)?;
             let mut logits = lm.forward_logits(lm_state, &prompt_ids, Stage::Plan, &self.vocab)?;
             let mut generated: Vec<u32> = Vec::new();
-            for _ in 0..MAX_PLAN_TOKENS {
+            let mut closed_think = false;
+            for step in 0..MAX_PLAN_TOKENS {
                 check_cancel(cancel)?;
                 apply_stage_vocab_mask(&mut logits, Stage::Plan, &self.vocab);
                 let next_id = sample_from_logits(&logits, &request.plan_sampling, &mut rng)?;
                 if self.vocab.is_stop_token(Stage::Plan, next_id) {
+                    closed_think = true;
                     break;
                 }
                 generated.push(next_id);
-                logits = lm.forward_logits(lm_state, &[next_id], Stage::Plan, &self.vocab)?;
+                if step + 1 < MAX_PLAN_TOKENS {
+                    logits = lm.forward_logits(lm_state, &[next_id], Stage::Plan, &self.vocab)?;
+                }
+            }
+            if !closed_think {
+                continue;
             }
             let body = decode_text(&self.lm_tokenizer, &generated)?;
             let full_think = format!("{plan_prefix}{body}\n</think>");
-            if let Ok(plan) = parse_plan_yaml(&full_think, request.caption.as_str()) {
+            if let Ok(mut plan) = parse_plan_yaml(&full_think, request.caption.as_str()) {
+                apply_plan_overrides(&mut plan, &overrides);
                 parsed_plan = Some(plan);
                 break;
             }
@@ -438,7 +456,7 @@ impl MetalMusicEngine {
             let prompt_ids = encode_text(&self.lm_tokenizer, &abc_prompt)?;
             let mut logits = lm.forward_logits(lm_state, &prompt_ids, Stage::Abc, &self.vocab)?;
             let mut generated: Vec<u32> = Vec::new();
-            for _ in 0..MAX_ABC_TOKENS {
+            for step in 0..MAX_ABC_TOKENS {
                 check_cancel(cancel)?;
                 apply_stage_vocab_mask(&mut logits, Stage::Abc, &self.vocab);
                 apply_window_repetition_penalty(
@@ -452,11 +470,16 @@ impl MetalMusicEngine {
                     break;
                 }
                 generated.push(next_id);
-                let text_so_far = decode_text(&self.lm_tokenizer, &generated)?;
-                if text_so_far.contains("</abc>") {
+                // Decode only the trailing window to detect `</abc>` in O(1) per token.
+                let tail_start = generated.len().saturating_sub(8);
+                if let Some(tail) = generated.get(tail_start..)
+                    && decode_text(&self.lm_tokenizer, tail)?.contains("</abc>")
+                {
                     break;
                 }
-                logits = lm.forward_logits(lm_state, &[next_id], Stage::Abc, &self.vocab)?;
+                if step + 1 < MAX_ABC_TOKENS {
+                    logits = lm.forward_logits(lm_state, &[next_id], Stage::Abc, &self.vocab)?;
+                }
             }
             let raw_abc = decode_text(&self.lm_tokenizer, &generated)?;
             let completed = completed_abc_prefix(&raw_abc);
@@ -509,7 +532,9 @@ impl MetalMusicEngine {
                     window_index: 0,
                 });
             }
-            logits = lm.forward_logits(lm_state, &[next_id], Stage::Music, &self.vocab)?;
+            if step + 1 < target_tokens {
+                logits = lm.forward_logits(lm_state, &[next_id], Stage::Music, &self.vocab)?;
+            }
         }
 
         Ok((plan, abc_opt, music_tokens))
@@ -537,8 +562,10 @@ impl MetalMusicEngine {
         );
         let lyrics_text =
             format_dit_lyrics_text(plan.language.as_deref(), &request.lyrics.normalized());
-        let prompt_ids = encode_text(&self.dit_tokenizer, &prompt_text)?;
-        let lyric_ids = encode_text(&self.dit_tokenizer, &lyrics_text)?;
+        let mut prompt_ids = encode_text(&self.dit_tokenizer, &prompt_text)?;
+        prompt_ids.truncate(MAX_DIT_PROMPT_TOKENS);
+        let mut lyric_ids = encode_text(&self.dit_tokenizer, &lyrics_text)?;
+        lyric_ids.truncate(MAX_DIT_LYRIC_TOKENS);
         let (prefix_cond, prefix_len) =
             conditioner.encode_prefix(&prompt_text, &prompt_ids, &lyrics_text, &lyric_ids)?;
 
@@ -557,6 +584,7 @@ impl MetalMusicEngine {
                     base_seed,
                     Some(DEFAULT_AB3_STEPS),
                     shift,
+                    true,
                     None,
                 )?;
                 check_cancel(cancel)?;
@@ -600,6 +628,7 @@ impl MetalMusicEngine {
                         base_seed.wrapping_add(window_index as u64),
                         Some(DEFAULT_AB3_STEPS),
                         shift,
+                        false,
                         cont,
                     )?;
                     check_cancel(cancel)?;
@@ -731,16 +760,6 @@ impl GenerationBackend for MetalMusicEngine {
         check_cancel(cancel)?;
         let (mastered_pcm, wav_bytes) = master_and_encode_wav(&raw_pcm)?;
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        #[allow(clippy::cast_precision_loss)]
-        let duration_secs = (mastered_pcm.left.len() as f32) / (SAMPLE_RATE as f32);
-
-        on_event(SessionEvent::Completed {
-            total_samples: mastered_pcm.left.len(),
-            duration_secs,
-            wav_bytes: wav_bytes.len(),
-            ttfa_ms,
-            elapsed_ms,
-        });
 
         Ok(GenerationOutput {
             plan,
@@ -940,16 +959,6 @@ impl GenerationBackend for SyntheticMusicBackend {
         };
         let (mastered_pcm, wav_bytes) = master_and_encode_wav(&raw_pcm)?;
         let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-        #[allow(clippy::cast_precision_loss)]
-        let duration_secs = (mastered_pcm.left.len() as f32) / (SAMPLE_RATE as f32);
-
-        on_event(SessionEvent::Completed {
-            total_samples: mastered_pcm.left.len(),
-            duration_secs,
-            wav_bytes: wav_bytes.len(),
-            ttfa_ms: ttfa_ms.unwrap_or(0),
-            elapsed_ms,
-        });
 
         Ok(GenerationOutput {
             plan,

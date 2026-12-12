@@ -12,9 +12,9 @@ use std::sync::Arc;
 use ace_music_metal_runtime::{
     MetalBuffer, MetalContext, MetalResidencySet, SafetensorsReader, ScratchArena,
     decoder_ops::{
-        Conv2dParams, ConvTranspose2dParams, encode_add_f32, encode_conv_transpose2d_phase_f16,
-        encode_conv1d_k1_f32, encode_conv2d_direct_f16, encode_f16_to_f32, encode_f32_to_f16,
-        encode_snake_beta_1d_f32, encode_snake_beta_2d_f16,
+        Conv2dParams, ConvTranspose2dParams, encode_add_f32, encode_bottleneck_to_nhwc_f16,
+        encode_conv_transpose2d_phase_f16, encode_conv1d_k1_f32, encode_conv2d_direct_f16,
+        encode_f16_to_f32, encode_snake_beta_1d_f32, encode_snake_beta_2d_f16,
     },
 };
 use half::f16;
@@ -502,36 +502,33 @@ impl SpecDecoder {
         let in_ch = self.bottleneck.in_channels;
         let exp_ch = self.bottleneck.out_channels;
         let init_freq = self.pre_split.spec.in_freq;
+        let pre_in_ch = self.pre_split.spec.c_in;
         let split_ch = self.pre_split.spec.c_out / 2;
+        if pre_in_ch.saturating_mul(init_freq) != exp_ch {
+            return Err(DecoderError::Shape(format!(
+                "bottleneck out_channels {exp_ch} != pre_split c_in ({pre_in_ch}) * in_freq \
+                 ({init_freq})"
+            )));
+        }
 
-        // Allocate reusable arena comfortably sized for one chunk's 2D activations.
-        let final_t = frames
-            * self
-                .stream
-                .iter()
-                .map(|b| b.spec.stride_t)
-                .product::<usize>();
-        let final_f = init_freq
-            * self
-                .stream
-                .iter()
-                .map(|b| b.spec.stride_f)
-                .product::<usize>();
-        let arena_bytes = (final_t * final_f * 64 * 4).max(16 * 1024 * 1024);
-        let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
-
-        let lat_buf = self.ctx.buffer_from_slice(latents)?;
-        let bn_act1 = arena.alloc_elems::<f32>(frames * in_ch)?;
-        let bn_h1 = arena.alloc_elems::<f32>(frames * exp_ch)?;
-        let bn_h2 = arena.alloc_elems::<f32>(frames * exp_ch)?;
-        let bn_sc = arena.alloc_elems::<f32>(frames * exp_ch)?;
-        let pre_in_f16 = arena.alloc_elems::<f16>(frames * exp_ch)?;
-
-        // Run 1D bottleneck + pre_split_block in one batch, then split into L & R channels.
+        // Size scratch strictly for bottleneck + pre_split and drop before stereo stream decodes.
         let pre_out_elems = frames * init_freq * self.pre_split.spec.c_out;
         let pre_out = self.ctx.alloc_buffer(pre_out_elems * 2)?;
 
         {
+            let arena_bytes = (frames
+                * (in_ch * 4 + exp_ch * 16 + init_freq * self.pre_split.spec.c_out * 8)
+                + 64 * 1024)
+                .max(4 * 1024 * 1024);
+            let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
+
+            let lat_buf = self.ctx.buffer_from_slice(latents)?;
+            let bn_act1 = arena.alloc_elems::<f32>(frames * in_ch)?;
+            let bn_h1 = arena.alloc_elems::<f32>(frames * exp_ch)?;
+            let bn_h2 = arena.alloc_elems::<f32>(frames * exp_ch)?;
+            let bn_sc = arena.alloc_elems::<f32>(frames * exp_ch)?;
+            let pre_in_f16 = arena.alloc_elems::<f16>(frames * exp_ch)?;
+
             let batch = self.ctx.begin_batch()?;
             encode_snake_beta_1d_f32(
                 &self.ctx,
@@ -592,7 +589,10 @@ impl SpecDecoder {
             batch.memory_barrier();
             encode_add_f32(&self.ctx, &batch, bn_h2, bn_sc, bn_h2, frames * exp_ch)?;
             batch.memory_barrier();
-            encode_f32_to_f16(&self.ctx, &batch, bn_h2, pre_in_f16, frames * exp_ch)?;
+            // Upstream layout transform: [T, 256, 8] (f32) -> NHWC [T, 8, 256] (f16).
+            encode_bottleneck_to_nhwc_f16(
+                &self.ctx, &batch, bn_h2, pre_in_f16, frames, pre_in_ch, init_freq,
+            )?;
             batch.memory_barrier();
 
             self.encode_decoder_block(

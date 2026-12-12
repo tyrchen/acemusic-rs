@@ -230,6 +230,8 @@ impl MetalContext {
         if !self.supports_residency_sets {
             return Ok(MetalResidencySet {
                 set: None,
+                queue: self.queue.clone(),
+                attached: AtomicBool::new(false),
                 requested: AtomicBool::new(false),
                 total_bytes: 0,
             });
@@ -245,21 +247,27 @@ impl MetalContext {
             .map_err(|e| MetalError::Init(format!("failed to create MTLResidencySet: {e}")))?;
         Ok(MetalResidencySet {
             set: Some(set),
+            queue: self.queue.clone(),
+            attached: AtomicBool::new(false),
             requested: AtomicBool::new(false),
             total_bytes: 0,
         })
     }
 
-    /// Attaches a committed [`MetalResidencySet`] to the command queue.
+    /// Attaches a committed [`MetalResidencySet`] to the command queue (auto-detached on [`Drop`]).
     pub fn attach_residency_set(&self, residency: &MetalResidencySet) {
-        if let Some(set) = &residency.set {
+        if let Some(set) = &residency.set
+            && !residency.attached.swap(true, Ordering::AcqRel)
+        {
             self.queue.addResidencySet(set);
         }
     }
 
     /// Detaches a [`MetalResidencySet`] from the command queue.
     pub fn detach_residency_set(&self, residency: &MetalResidencySet) {
-        if let Some(set) = &residency.set {
+        if let Some(set) = &residency.set
+            && residency.attached.swap(false, Ordering::AcqRel)
+        {
             self.queue.removeResidencySet(set);
         }
     }
@@ -497,6 +505,23 @@ impl<'a> BufferSlice<'a> {
         self.len
     }
 
+    /// Creates a checked sub-slice `[rel_offset..rel_offset + len]` relative to this slice.
+    ///
+    /// # Errors
+    /// Returns [`MetalError::Shape`] if out of bounds of this slice.
+    pub fn subslice(&self, rel_offset: usize, len: usize) -> MetalResult<Self> {
+        let rel_end = rel_offset
+            .checked_add(len)
+            .ok_or_else(|| MetalError::Shape("BufferSlice::subslice overflow".to_owned()))?;
+        if rel_end > self.len {
+            return Err(MetalError::Shape(format!(
+                "BufferSlice::subslice out of bounds: rel_offset={rel_offset} len={len} cap={}",
+                self.len
+            )));
+        }
+        Self::new(self.buffer, self.offset.saturating_add(rel_offset), len)
+    }
+
     pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLBuffer> {
         self.buffer.raw()
     }
@@ -522,6 +547,8 @@ impl<'a> BufferSlice<'a> {
 /// Manages GPU residency (`MTLResidencySet` on macOS 15+) for resident model weights.
 pub struct MetalResidencySet {
     set: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    attached: AtomicBool,
     requested: AtomicBool,
     total_bytes: usize,
 }
@@ -570,10 +597,13 @@ impl MetalResidencySet {
 
 impl Drop for MetalResidencySet {
     fn drop(&mut self) {
-        if self.requested.swap(false, Ordering::AcqRel)
-            && let Some(set) = &self.set
-        {
-            set.endResidency();
+        if let Some(set) = &self.set {
+            if self.attached.swap(false, Ordering::AcqRel) {
+                self.queue.removeResidencySet(set);
+            }
+            if self.requested.swap(false, Ordering::AcqRel) {
+                set.endResidency();
+            }
         }
     }
 }

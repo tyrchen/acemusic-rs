@@ -93,6 +93,27 @@ kernel void f16_to_f32(
     dst[gid] = float(src[gid]);
 }
 
+/// Transposes EAR-VAE2 1D bottleneck FP32 output `[T, C * F]` (ordered `[T, C, F]`) into 2D NHWC
+/// FP16 `[T, F, C]` (`clade:RES-186` §5.1, `audio_decoder_model.py:286`).
+/// Grid: `(channels, freq_bins, time_len)`.
+kernel void bottleneck_to_nhwc_f16(
+    device const float* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint& time_len [[buffer(2)]],
+    constant uint& channels [[buffer(3)]],
+    constant uint& freq_bins [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint f = gid.y;
+    uint t = gid.z;
+    if (c >= channels || f >= freq_bins || t >= time_len) return;
+
+    ulong src_idx = ((ulong)t * (ulong)channels + (ulong)c) * (ulong)freq_bins + (ulong)f;
+    ulong dst_idx = ((ulong)t * (ulong)freq_bins + (ulong)f) * (ulong)channels + (ulong)c;
+    dst[dst_idx] = half(src[src_idx]);
+}
+
 /// 2D SnakeBeta activation in NHWC `[T, F, C]` (FP16 I/O, FP32 math).
 /// Per `clade:RES-186` §5.1, `alpha[F]` and `inv_beta[F]` are per-frequency-bin (shared across `C`).
 /// Safe in-place (`x == out`).

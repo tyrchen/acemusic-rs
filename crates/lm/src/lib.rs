@@ -18,7 +18,8 @@ pub use sampler::{
     sample_from_logits, truncated_distribution,
 };
 pub use stages::{
-    MAX_ABC_TOKENS, MAX_PLAN_RETRIES, MAX_PLAN_TOKENS, PLAN_RETRY_SEED_STRIDE, PlanMetadata,
-    PlanOverrides, SYSTEM_PROMPT, build_chat_prompt, build_music_stage_prefix, build_plan_prefix,
-    completed_abc_prefix, parse_plan_yaml, plan_retry_seed,
+    MAX_ABC_TOKENS, MAX_PLAN_RETRIES, MAX_PLAN_TOKENS, MIN_AUTOMATIC_DURATION_SECS,
+    PLAN_RETRY_SEED_STRIDE, PlanMetadata, PlanOverrides, SYSTEM_PROMPT, apply_plan_overrides,
+    build_chat_prompt, build_music_stage_prefix, build_plan_prefix, completed_abc_prefix,
+    parse_plan_yaml, plan_retry_seed,
 };

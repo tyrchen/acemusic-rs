@@ -191,6 +191,44 @@ pub fn encode_f32_to_f16(
     Ok(())
 }
 
+/// Transposes EAR-VAE2 1D bottleneck FP32 output `[T, C, F]` into 2D NHWC FP16 `[T, F, C]`
+/// (`clade:RES-186` §5.1).
+///
+/// # Errors
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
+pub fn encode_bottleneck_to_nhwc_f16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    src_f32: BufferSlice<'_>,
+    dst_f16: BufferSlice<'_>,
+    time_len: usize,
+    channels: usize,
+    freq_bins: usize,
+) -> MetalResult<()> {
+    let elems = time_len.saturating_mul(channels).saturating_mul(freq_bins);
+    if elems == 0 {
+        return Ok(());
+    }
+    check_aligned(src_f32, elems.saturating_mul(4), 4, "src_f32")?;
+    check_aligned(dst_f16, elems.saturating_mul(2), 2, "dst_f16")?;
+
+    let pso = ctx.pipeline("bottleneck_to_nhwc_f16")?;
+    let t_u32 = checked_u32(time_len, "time_len")?;
+    let c_u32 = checked_u32(channels, "channels")?;
+    let f_u32 = checked_u32(freq_bins, "freq_bins")?;
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, src_f32);
+    batch.set_slice(1, dst_f16);
+    batch.set_bytes(2, &t_u32);
+    batch.set_bytes(3, &c_u32);
+    batch.set_bytes(4, &f_u32);
+    batch.dispatch_threads(
+        (channels, freq_bins, time_len),
+        (channels.min(32), freq_bins.min(8), 1),
+    );
+    Ok(())
+}
+
 /// Converts FP16 (`half`) buffer to FP32.
 ///
 /// # Errors
@@ -624,6 +662,53 @@ mod tests {
                         .map(|(g, &e)| (f64::from(g.to_f32()) - e).abs())
                         .fold(0.0f64, f64::max);
                     assert!(max_err < 2e-3, "phase ConvTranspose2d max_err={max_err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_transpose_bottleneck_tcf_to_nhwc_f16() {
+        let Ok(ctx) = MetalContext::new() else {
+            return;
+        };
+        let (t_len, c_len, f_len) = (3usize, 16usize, 8usize);
+        let mut src = vec![0.0f32; t_len * c_len * f_len];
+        for t in 0..t_len {
+            for c in 0..c_len {
+                for f in 0..f_len {
+                    src[(t * c_len + c) * f_len + f] = (t * 100 + c * 10 + f) as f32 * 0.25;
+                }
+            }
+        }
+        if let (Ok(sb), Ok(db)) = (ctx.buffer_from_slice(&src), ctx.alloc_buffer(src.len() * 2)) {
+            if let Ok(batch) = ctx.begin_batch() {
+                assert!(
+                    encode_bottleneck_to_nhwc_f16(
+                        &ctx,
+                        &batch,
+                        sb.as_slice(),
+                        db.as_slice(),
+                        t_len,
+                        c_len,
+                        f_len,
+                    )
+                    .is_ok()
+                );
+                assert!(batch.commit_and_wait().is_ok());
+            }
+            if let Ok(got) = db.read_vec::<f16>(0, src.len()) {
+                for t in 0..t_len {
+                    for f in 0..f_len {
+                        for c in 0..c_len {
+                            let expected = (t * 100 + c * 10 + f) as f32 * 0.25;
+                            let actual = got[(t * f_len + f) * c_len + c].to_f32();
+                            assert!(
+                                (actual - expected).abs() < 1e-2,
+                                "mismatch at (t={t}, f={f}, c={c}): {actual} != {expected}"
+                            );
+                        }
+                    }
                 }
             }
         }

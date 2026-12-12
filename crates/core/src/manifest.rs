@@ -308,10 +308,9 @@ fn resolve_lm_dir(
 ) -> CoreResult<(&'static str, WeightPrecision)> {
     // Prefer the canonical BF16 `lm/` checkpoint on Apple Silicon so the native Metal runtime can
     // quantize directly on load into its unified group-32 INT4/INT8 GPU layout without depending on
-    // vLLM compressed-tensors packing.
-    let _ = preferred;
+    // vLLM compressed-tensors packing. Preserve `preferred` as the target runtime precision.
     if root.join("lm").join("model.safetensors").is_file() {
-        return Ok(("lm", WeightPrecision::Bf16));
+        return Ok(("lm", preferred));
     }
     Err(CoreError::Manifest(
         "required BF16 language model directory (lm/model.safetensors) not found".to_owned(),
@@ -361,7 +360,7 @@ mod tests {
             let manifest = ModelManifest::load(dir.path(), WeightPrecision::Int4, LoopDepth::Two);
             assert!(manifest.is_ok());
             if let Ok(m) = manifest {
-                assert_eq!(m.resolved_precision, WeightPrecision::Bf16);
+                assert_eq!(m.resolved_precision, WeightPrecision::Int4);
                 assert_eq!(m.loop_config.injection, "orthoinj");
                 assert_eq!(m.decoder_config.fft_size, 4096);
                 assert!(m.drafter_weights.is_none());

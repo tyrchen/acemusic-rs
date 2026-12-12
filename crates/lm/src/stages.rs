@@ -9,6 +9,16 @@ use ace_music_rs_core::{
 
 use crate::error::{LmError, LmResult};
 
+/// Minimum automatic duration in seconds when duration is not explicitly pinned by the user
+/// (`vendors/ACE-Music-V1-Flash/acemusic/lm/contract.py:17`).
+pub const MIN_AUTOMATIC_DURATION_SECS: u16 = 30;
+
+fn is_sentinel_value(val: &str) -> bool {
+    val.is_empty()
+        || val.eq_ignore_ascii_case("n/a")
+        || val.eq_ignore_ascii_case("none")
+        || val.eq_ignore_ascii_case("null")
+}
 /// Maximum tokens allowed during the `plan` (`<think>`) stage.
 pub const MAX_PLAN_TOKENS: usize = 1_024;
 /// Maximum tokens allowed during the optional `abc` score stage.
@@ -144,7 +154,7 @@ pub fn parse_plan_yaml(raw_output: &str, fallback_caption: &str) -> LmResult<Pla
                     bpm = Some(parsed);
                 }
             }
-            "caption" if !val.is_empty() => caption = Some(val.to_owned()),
+            "caption" if !is_sentinel_value(val) => caption = Some(val.to_owned()),
             "duration" => {
                 let digits = val.split_whitespace().next().unwrap_or(val);
                 if let Ok(parsed) = digits.parse::<f32>()
@@ -156,9 +166,9 @@ pub fn parse_plan_yaml(raw_output: &str, fallback_caption: &str) -> LmResult<Pla
                     duration = Some(secs);
                 }
             }
-            "keyscale" if !val.is_empty() => keyscale = Some(val.to_owned()),
-            "language" if !val.is_empty() => language = Some(val.to_owned()),
-            "timesignature" if !val.is_empty() => timesignature = Some(val.to_owned()),
+            "keyscale" if !is_sentinel_value(val) => keyscale = Some(val.to_owned()),
+            "language" if !is_sentinel_value(val) => language = Some(val.to_owned()),
+            "timesignature" if !is_sentinel_value(val) => timesignature = Some(val.to_owned()),
             _ => {}
         }
     }
@@ -179,27 +189,81 @@ pub fn parse_plan_yaml(raw_output: &str, fallback_caption: &str) -> LmResult<Pla
     })
 }
 
+/// Applies explicit user overrides (duration, bpm, keyscale, timesignature) onto a parsed
+/// [`PlanMetadata`], rewrites `duration:` inside `raw_think_block` when duration is pinned, and
+/// enforces [`MIN_AUTOMATIC_DURATION_SECS`] (`30s`) for unpinned automatic durations.
+pub fn apply_plan_overrides(plan: &mut PlanMetadata, overrides: &PlanOverrides) {
+    if let Some(bpm) = overrides.bpm {
+        plan.bpm = Some(bpm.get());
+    }
+    if let Some(ref ks) = overrides.keyscale {
+        plan.keyscale = Some(ks.clone());
+    }
+    if let Some(ref ts) = overrides.timesignature {
+        plan.timesignature = Some(ts.clone());
+    }
+    if let Some(dur) = overrides.duration {
+        let secs = dur.get();
+        plan.duration_secs = secs;
+        let rewritten: Vec<String> = plan
+            .raw_think_block
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("duration:") {
+                    format!("duration: {secs}")
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
+        plan.raw_think_block = rewritten.join("\n");
+    } else if plan.duration_secs < MIN_AUTOMATIC_DURATION_SECS {
+        plan.duration_secs = MIN_AUTOMATIC_DURATION_SECS;
+    }
+}
+
 /// Truncates an unclosed `<abc>` score to the last complete bar (`|`) matching upstream
 /// `completed_abc_prefix` (`vendors/ACE-Music-V1-Flash/acemusic/lm/stages.py:106-120`).
 ///
-/// Returns `None` if no complete bar exists, signalling the coordinator to fall back to
-/// `use_abc: false`.
+/// Requires a `K:` header line and at least one note/rest character (`[A-Ga-gzZ]`) after the key
+/// header; returns `None` otherwise, signalling fallback to `use_abc: false`.
 #[must_use]
 pub fn completed_abc_prefix(raw_abc: &str) -> Option<String> {
     let trimmed = raw_abc.trim();
-    if let Some(closed) = trimmed.strip_suffix("</abc>") {
-        let inner = closed.trim_end();
-        if !inner.is_empty() {
-            return Some(format!("{inner}\n</abc>"));
+    let candidate = if let Some(closed) = trimmed.strip_suffix("</abc>") {
+        closed.trim_end()
+    } else {
+        let last_bar = trimmed.rfind('|')?;
+        trimmed.get(..=last_bar)?.trim_end()
+    };
+    if candidate.is_empty() {
+        return None;
+    }
+    let mut saw_key = false;
+    let mut saw_note = false;
+    for line in candidate.lines() {
+        let l = line.trim();
+        if l.starts_with('%') {
+            continue;
         }
+        if !saw_key {
+            if l.starts_with("K:") {
+                saw_key = true;
+            }
+            continue;
+        }
+        if l.contains('|')
+            && l.bytes()
+                .any(|b| matches!(b, b'A'..=b'G' | b'a'..=b'g' | b'z' | b'Z'))
+        {
+            saw_note = true;
+            break;
+        }
+    }
+    if !saw_key || !saw_note {
         return None;
     }
-    let last_bar = trimmed.rfind('|')?;
-    let prefix = trimmed.get(..=last_bar)?.trim_end();
-    if prefix.is_empty() {
-        return None;
-    }
-    Some(format!("{prefix}\n</abc>"))
+    Some(format!("{candidate}\n</abc>"))
 }
 
 /// Builds the music-stage prefix given the chat prompt, plan block, and optional completed ABC
@@ -264,5 +328,40 @@ mod tests {
 
         let no_bar = "X:1\nM:4/4\nK:C\nC D E";
         assert!(completed_abc_prefix(no_bar).is_none());
+
+        let no_key = "X:1\nM:4/4\nC D E F |";
+        assert!(completed_abc_prefix(no_key).is_none());
+    }
+
+    #[test]
+    fn test_should_enforce_plan_overrides_sentinels_and_auto_floor() {
+        let raw = "<think>\nbpm: 95\ncaption: N/A\nduration: 12\nkeyscale: none\nlanguage: \
+                   null\n</think>";
+        let parsed = parse_plan_yaml(raw, "Fallback caption");
+        assert!(parsed.is_ok());
+        if let Ok(mut plan) = parsed {
+            assert_eq!(plan.caption, "Fallback caption");
+            assert!(plan.keyscale.is_none());
+            assert!(plan.language.is_none());
+
+            // Without duration override, automatic floor clamps 12s -> 30s.
+            apply_plan_overrides(&mut plan, &PlanOverrides::default());
+            assert_eq!(plan.duration_secs, MIN_AUTOMATIC_DURATION_SECS);
+
+            // Explicit user override pins duration and rewrites raw_think_block.
+            let pinned = DurationSecs::new(15);
+            assert!(pinned.is_ok());
+            if let Ok(dur) = pinned {
+                apply_plan_overrides(
+                    &mut plan,
+                    &PlanOverrides {
+                        duration: Some(dur),
+                        ..PlanOverrides::default()
+                    },
+                );
+                assert_eq!(plan.duration_secs, 15);
+                assert!(plan.raw_think_block.contains("duration: 15"));
+            }
+        }
     }
 }

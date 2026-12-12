@@ -11,6 +11,21 @@ fn checked_u32(val: usize, name: &str) -> MetalResult<u32> {
 }
 
 fn check_slice_bytes(slice: BufferSlice<'_>, min_bytes: usize, name: &str) -> MetalResult<()> {
+    check_aligned(slice, min_bytes, 2, name)
+}
+
+fn check_aligned(
+    slice: BufferSlice<'_>,
+    min_bytes: usize,
+    align: usize,
+    name: &str,
+) -> MetalResult<()> {
+    if !slice.offset().is_multiple_of(align) {
+        return Err(MetalError::Shape(format!(
+            "{name} offset {} is not {align}-byte aligned",
+            slice.offset()
+        )));
+    }
     if slice.byte_len() < min_bytes {
         return Err(MetalError::Shape(format!(
             "{name} buffer too small: have {}B, need {min_bytes}B",
@@ -185,28 +200,36 @@ pub fn encode_gdn_recurrent_scan_f32(
         .saturating_mul(2);
     check_slice_bytes(b_raw_bf16, gate_bytes, "b_raw_bf16")?;
     check_slice_bytes(a_raw_bf16, gate_bytes, "a_raw_bf16")?;
-    check_slice_bytes(a_log_f32, params.num_v_heads.saturating_mul(4), "a_log_f32")?;
-    check_slice_bytes(
+    check_aligned(
+        a_log_f32,
+        params.num_v_heads.saturating_mul(4),
+        4,
+        "a_log_f32",
+    )?;
+    check_aligned(
         dt_bias_f32,
         params.num_v_heads.saturating_mul(4),
+        4,
         "dt_bias_f32",
     )?;
-    check_slice_bytes(
+    check_aligned(
         state_f32,
         params
             .num_v_heads
             .saturating_mul(params.head_k_dim)
             .saturating_mul(params.head_v_dim)
             .saturating_mul(4),
+        4,
         "state_f32",
     )?;
-    check_slice_bytes(
+    check_aligned(
         out_f32,
         params
             .seq_len
             .saturating_mul(params.num_v_heads)
             .saturating_mul(params.head_v_dim)
             .saturating_mul(4),
+        4,
         "out_f32",
     )?;
 

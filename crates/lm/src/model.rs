@@ -412,6 +412,7 @@ impl LoopedQwen35Model {
         ctx: Arc<MetalContext>,
         lm_reader: &SafetensorsReader,
         loop_reader: &SafetensorsReader,
+        loop_initial_state: Option<&SafetensorsReader>,
         cfg: LoopedQwen35Config,
         precision: WeightPrecision,
         ortho_eps: Option<f32>,
@@ -606,38 +607,45 @@ impl LoopedQwen35Model {
         let scale_f32 = ctx.buffer_from_slice(&scale_vec)?;
         let decay_f32 = ctx.buffer_from_slice(&decay_vec)?;
 
-        // Deterministic seeded initial loop state `[max_seq_len, hidden_size]` ~ N(0, 1/sqrt(H))
-        let total_init = cfg.max_seq_len.saturating_mul(cfg.hidden_size);
-        #[allow(clippy::cast_precision_loss)]
-        let inv_sqrt_h = 1.0f64 / (cfg.hidden_size as f64).sqrt();
-        let mut init_vals = Vec::with_capacity(total_init);
-        let mut rng_state: u64 = 42;
-        let next_u01 = |st: &mut u64| -> f64 {
-            *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = *st;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
+        let initial_state = if let Some(init_reader) = loop_initial_state
+            && init_reader.contains("initial_state")
+        {
+            init_reader.load_bf16_buffer(&ctx, "initial_state")?
+        } else {
+            // Deterministic seeded initial loop state `[max_seq_len, hidden_size]` ~ N(0,
+            // 1/sqrt(H))
+            let total_init = cfg.max_seq_len.saturating_mul(cfg.hidden_size);
             #[allow(clippy::cast_precision_loss)]
-            let u = ((z >> 11) as f64 + 0.5) * (1.0 / ((1u64 << 53) as f64));
-            u
-        };
-        let mut idx = 0usize;
-        while idx < total_init {
-            let u1 = next_u01(&mut rng_state).max(1e-12);
-            let u2 = next_u01(&mut rng_state);
-            let r = (-2.0 * u1.ln()).sqrt() * inv_sqrt_h;
-            let theta = 2.0 * std::f64::consts::PI * u2;
-            #[allow(clippy::cast_possible_truncation)]
-            init_vals.push(bf16::from_f32((r * theta.cos()) as f32));
-            idx += 1;
-            if idx < total_init {
+            let inv_sqrt_h = 1.0f64 / (cfg.hidden_size as f64).sqrt();
+            let mut init_vals = Vec::with_capacity(total_init);
+            let mut rng_state: u64 = 42;
+            let next_u01 = |st: &mut u64| -> f64 {
+                *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = *st;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                #[allow(clippy::cast_precision_loss)]
+                let u = ((z >> 11) as f64 + 0.5) * (1.0 / ((1u64 << 53) as f64));
+                u
+            };
+            let mut idx = 0usize;
+            while idx < total_init {
+                let u1 = next_u01(&mut rng_state).max(1e-12);
+                let u2 = next_u01(&mut rng_state);
+                let r = (-2.0 * u1.ln()).sqrt() * inv_sqrt_h;
+                let theta = 2.0 * std::f64::consts::PI * u2;
                 #[allow(clippy::cast_possible_truncation)]
-                init_vals.push(bf16::from_f32((r * theta.sin()) as f32));
+                init_vals.push(bf16::from_f32((r * theta.cos()) as f32));
                 idx += 1;
+                if idx < total_init {
+                    #[allow(clippy::cast_possible_truncation)]
+                    init_vals.push(bf16::from_f32((r * theta.sin()) as f32));
+                    idx += 1;
+                }
             }
-        }
-        let initial_state = ctx.buffer_from_slice(&init_vals)?;
+            ctx.buffer_from_slice(&init_vals)?
+        };
 
         let loop_boundary = LoopBoundaryWeights {
             projection,
@@ -655,17 +663,16 @@ impl LoopedQwen35Model {
         &self.cfg
     }
 
-    /// Runs one forward step (single-token decode or multi-token prefill) through all
-    /// `16 + 8 * loop_depth` logical layers in a single Metal `CommandBatch`, returning FP32
-    /// logits for the final token of `token_ids`.
+    /// Runs one forward step (single-token decode or chunked multi-token prefill) through all
+    /// `16 + 8 * loop_depth` logical layers, returning FP32 logits for the final token of
+    /// `token_ids`.
     ///
-    /// In [`Stage::Music`], only the 32,770 active music+stop rows of the tied LM head are
-    /// projected on the GPU (saving ~88% LM-head bandwidth), while non-music entries are filled
-    /// with `-inf`.
+    /// Long prefills (`> 256` tokens, e.g. `<abc>` scores) are automatically chunked at `256`
+    /// tokens per command batch so scratch memory stays comfortably within the 64 MiB
+    /// `ScratchArena`, and only the final token row is projected through the LM head.
     ///
     /// # Errors
     /// Returns [`LmError`] on context overflow, empty input, or GPU execution error.
-    #[allow(clippy::too_many_lines)]
     pub fn forward_logits(
         &self,
         lm_state: &mut LmState,
@@ -673,22 +680,54 @@ impl LoopedQwen35Model {
         active_stage: Stage,
         vocab: &VocabLayout,
     ) -> LmResult<Vec<f32>> {
-        let seq_len = token_ids.len();
-        if seq_len == 0 {
+        const PREFILL_CHUNK: usize = 256;
+        if token_ids.is_empty() {
             return Err(LmError::Config("token_ids must not be empty".to_owned()));
         }
-        let pos_offset = lm_state.pos;
-        let next_pos = pos_offset.saturating_add(seq_len);
+        let next_pos = lm_state.pos.saturating_add(token_ids.len());
         if next_pos > lm_state.max_seq_len {
             return Err(LmError::ContextOverflow {
                 current: next_pos,
                 limit: lm_state.max_seq_len,
             });
         }
+
+        let mut offset = 0usize;
+        while offset < token_ids.len() {
+            let end = (offset + PREFILL_CHUNK).min(token_ids.len());
+            let is_last_chunk = end == token_ids.len();
+            let chunk = token_ids
+                .get(offset..end)
+                .ok_or_else(|| LmError::Config("invalid prefill chunk bounds".to_owned()))?;
+            let maybe_logits =
+                self.forward_chunk(lm_state, chunk, active_stage, vocab, is_last_chunk)?;
+            if let Some(logits) = maybe_logits {
+                return Ok(logits);
+            }
+            offset = end;
+        }
+        Err(LmError::Config(
+            "prefill loop exited without logits".to_owned(),
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn forward_chunk(
+        &self,
+        lm_state: &mut LmState,
+        token_ids: &[u32],
+        active_stage: Stage,
+        vocab: &VocabLayout,
+        compute_logits: bool,
+    ) -> LmResult<Option<Vec<f32>>> {
+        let seq_len = token_ids.len();
+        let pos_offset = lm_state.pos;
+        let next_pos = pos_offset.saturating_add(seq_len);
         tracing::trace!(
             stage = %active_stage,
             seq_len,
             pos_offset,
+            compute_logits,
             logical_layers = self.cfg.loop_depth.logical_layers(),
             "dispatching Looped Qwen3.5 forward batch"
         );
@@ -1138,25 +1177,31 @@ impl LoopedQwen35Model {
             }
         }
 
-        // Final zero-centered RMSNorm (`1 + w`) before LM head projection.
+        if !compute_logits {
+            batch.commit_and_wait()?;
+            state.pos = next_pos;
+            return Ok(None);
+        }
+
+        // Final zero-centered RMSNorm (`1 + w`) on the last token row only, then project a single
+        // row through the LM head (keeps ScratchArena usage constant at <= 1.7 MiB regardless of
+        // prefill `seq_len`).
+        let last_hidden = hidden.subslice((seq_len - 1) * h_dim * 2, h_dim * 2)?;
+        let last_norm = norm_buf.subslice(0, h_dim * 2)?;
         encode_rmsnorm_offset_bf16(
             &self.ctx,
             &batch,
-            hidden,
+            last_hidden,
             self.final_norm.as_slice(),
-            norm_buf,
-            seq_len,
+            last_norm,
+            1,
             h_dim,
             self.cfg.rms_norm_eps,
         )?;
         batch.memory_barrier();
 
-        // Extract final token row slice inside `norm_buf` via a dedicated single-row buffer if
-        // seq_len > 1, or directly project `norm_buf` when seq_len == 1.
         // In Stage::Music, slice the tied LM head to `[first_music_id..=last_music_id]` plus the 2
         // stop tokens (`~88%` bandwidth reduction!).
-        let logits_bf16;
-        let logits_f32;
         if matches!(active_stage, Stage::Music) {
             let music_count =
                 (vocab.last_music_id.saturating_sub(vocab.first_music_id) as usize) + 1;
@@ -1171,91 +1216,76 @@ impl LoopedQwen35Model {
                 .embed_tokens
                 .subslice((vocab.im_end_token_id as usize) * h_dim * 2, h_dim * 2)?;
 
-            logits_bf16 = state.arena.alloc_elems::<bf16>(seq_len * music_count)?;
-            logits_f32 = state.arena.alloc_elems::<f32>(seq_len * music_count)?;
-            let eos_out = state.arena.alloc_elems::<bf16>(seq_len)?;
-            let im_end_out = state.arena.alloc_elems::<bf16>(seq_len)?;
+            let logits_bf16 = state.arena.alloc_elems::<bf16>(music_count)?;
+            let logits_f32 = state.arena.alloc_elems::<f32>(music_count)?;
+            let eos_out = state.arena.alloc_elems::<bf16>(1)?;
+            let im_end_out = state.arena.alloc_elems::<bf16>(1)?;
 
             encode_linear_bf16(
                 &self.ctx,
                 &batch,
-                norm_buf,
+                last_norm,
                 music_head,
                 None,
                 logits_bf16,
-                seq_len,
+                1,
                 h_dim,
                 music_count,
             )?;
             encode_linear_bf16(
-                &self.ctx, &batch, norm_buf, eos_row, None, eos_out, seq_len, h_dim, 1,
+                &self.ctx, &batch, last_norm, eos_row, None, eos_out, 1, h_dim, 1,
             )?;
             encode_linear_bf16(
-                &self.ctx, &batch, norm_buf, im_end_row, None, im_end_out, seq_len, h_dim, 1,
+                &self.ctx, &batch, last_norm, im_end_row, None, im_end_out, 1, h_dim, 1,
             )?;
             batch.memory_barrier();
-            encode_bf16_to_f32(
-                &self.ctx,
-                &batch,
-                logits_bf16,
-                logits_f32,
-                seq_len * music_count,
-            )?;
+            encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, music_count)?;
             batch.commit_and_wait()?;
 
             state.pos = next_pos;
-            let all_music = logits_f32.read_vec::<f32>(seq_len * music_count)?;
-            let eos_vals = eos_out.read_vec::<bf16>(seq_len)?;
-            let im_end_vals = im_end_out.read_vec::<bf16>(seq_len)?;
+            let music_vals = logits_f32.read_vec::<f32>(music_count)?;
+            let eos_vals = eos_out.read_vec::<bf16>(1)?;
+            let im_end_vals = im_end_out.read_vec::<bf16>(1)?;
 
             let mut full = vec![f32::NEG_INFINITY; self.cfg.vocab_size];
-            let last_start = (seq_len - 1) * music_count;
-            if let (Some(dst), Some(src)) = (
-                full.get_mut(
-                    (vocab.first_music_id as usize)..(vocab.first_music_id as usize) + music_count,
-                ),
-                all_music.get(last_start..last_start + music_count),
+            if let Some(dst) = full.get_mut(
+                (vocab.first_music_id as usize)..(vocab.first_music_id as usize) + music_count,
             ) {
-                dst.copy_from_slice(src);
+                dst.copy_from_slice(&music_vals);
             }
             if let (Some(slot), Some(val)) =
-                (full.get_mut(vocab.eos_token_id as usize), eos_vals.last())
+                (full.get_mut(vocab.eos_token_id as usize), eos_vals.first())
             {
                 *slot = val.to_f32();
             }
             if let (Some(slot), Some(val)) = (
                 full.get_mut(vocab.im_end_token_id as usize),
-                im_end_vals.last(),
+                im_end_vals.first(),
             ) {
                 *slot = val.to_f32();
             }
-            Ok(full)
+            Ok(Some(full))
         } else {
             let v_sz = self.cfg.vocab_size;
-            logits_bf16 = state.arena.alloc_elems::<bf16>(seq_len * v_sz)?;
-            logits_f32 = state.arena.alloc_elems::<f32>(seq_len * v_sz)?;
+            let logits_bf16 = state.arena.alloc_elems::<bf16>(v_sz)?;
+            let logits_f32 = state.arena.alloc_elems::<f32>(v_sz)?;
             encode_linear_bf16(
                 &self.ctx,
                 &batch,
-                norm_buf,
+                last_norm,
                 self.embed_tokens.as_slice(),
                 None,
                 logits_bf16,
-                seq_len,
+                1,
                 h_dim,
                 v_sz,
             )?;
             batch.memory_barrier();
-            encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, seq_len * v_sz)?;
+            encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, v_sz)?;
             batch.commit_and_wait()?;
 
             state.pos = next_pos;
-            let all = logits_f32.read_vec::<f32>(seq_len * v_sz)?;
-            let last_start = (seq_len - 1) * v_sz;
-            Ok(all
-                .get(last_start..last_start + v_sz)
-                .unwrap_or_default()
-                .to_vec())
+            Ok(Some(logits_f32.read_vec::<f32>(v_sz)?))
         }
     }
 }

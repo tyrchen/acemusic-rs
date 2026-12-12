@@ -29,7 +29,7 @@ use ace_music_metal_runtime::{
         encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16, encode_swiglu_bf16,
     },
 };
-use ace_music_rs_core::WeightPrecision;
+use ace_music_rs_core::{WINDOW_FRAMES, WeightPrecision};
 use half::bf16;
 
 use crate::{
@@ -53,7 +53,7 @@ pub fn format_dit_prompt_text(
     format!(
         "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n# \
          Caption\n{caption}\n\n# Metas\n- bpm: {bpm_str}\n- timesignature: {ts_str}\n- keyscale: \
-         {key_str}\n- duration: {duration_secs} seconds\n<|endoftext|>"
+         {key_str}\n- duration: {duration_secs} seconds\n<|endoftext|>\n"
     )
 }
 
@@ -61,7 +61,7 @@ pub fn format_dit_prompt_text(
 #[must_use]
 pub fn format_dit_lyrics_text(language: Option<&str>, lyrics: &str) -> String {
     let lang = language.unwrap_or("zxx");
-    format!("# Languages\n{lang}\n\n# Lyric\n{lyrics}<|endoftext|>")
+    format!("# Languages\n{lang}\n\n# Lyric\n{lyrics}<|endoftext|>\n")
 }
 
 /// Computes the 256-dim FP32 sinusoid timestep embedding (`max_period = 10000`, `[cos, sin]`).
@@ -475,14 +475,14 @@ impl DitModel {
         let time_embed = reader.load_bf16_buffer(&ctx, "model.embeddings.time_embed.weight")?;
 
         let silence_all = reader.load_f32_vec("silence_latents")?;
-        let silence_frame: Vec<bf16> = silence_all
-            .get(..cfg.latent_channels)
-            .ok_or_else(|| {
-                DitError::Shape("silence_latents shorter than latent_channels".to_owned())
-            })?
-            .iter()
-            .map(|&v| bf16::from_f32(v))
-            .collect();
+        if silence_all.is_empty() || !silence_all.len().is_multiple_of(cfg.latent_channels) {
+            return Err(DitError::Shape(format!(
+                "silence_latents len {} must be a positive multiple of latent_channels {}",
+                silence_all.len(),
+                cfg.latent_channels
+            )));
+        }
+        let silence_frame: Vec<bf16> = silence_all.into_iter().map(bf16::from_f32).collect();
         let null_vocal_f32 = reader.load_f32_vec("model.vocal_ref_encoder.null_token")?;
         if null_vocal_f32.len() != cfg.hidden_size {
             return Err(DitError::Shape(format!(
@@ -718,11 +718,22 @@ impl DitModel {
         let q_tot = self.cfg.num_q_heads * self.cfg.head_dim;
         let kv_tot = self.cfg.num_kv_heads * self.cfg.head_dim;
 
-        // Prepare host inputs: x_t BF16, tiled silence source, mask IDs, every-5-frame time marks
+        // Prepare host inputs: x_t BF16, cyclically tiled multi-frame silence source, mask IDs,
+        // and every-5-frame time marks (`acemusic/backend/pytorch/dit.py:320`).
         let x_bf16: Vec<bf16> = x_t_f32.iter().map(|&v| bf16::from_f32(v)).collect();
+        let silence_frames = self.proj.silence_frame.len() / ch;
+        if silence_frames == 0 || !self.proj.silence_frame.len().is_multiple_of(ch) {
+            return Err(DitError::Shape(format!(
+                "invalid silence_frame buffer length {} for ch={ch}",
+                self.proj.silence_frame.len()
+            )));
+        }
         let mut src_bf16 = Vec::with_capacity(frames * ch);
-        for _ in 0..frames {
-            src_bf16.extend_from_slice(&self.proj.silence_frame);
+        for i in 0..frames {
+            let s_idx = i % silence_frames;
+            if let Some(row) = self.proj.silence_frame.get(s_idx * ch..(s_idx + 1) * ch) {
+                src_bf16.extend_from_slice(row);
+            }
         }
         let mask_ids = vec![1u32; frames];
         let time_ids: Vec<u32> = (0..frames)
@@ -756,9 +767,28 @@ impl DitModel {
         }
         let seq_buf = self.ctx.buffer_from_slice(&seq_init)?;
 
-        let arena_bytes = (total_seq
-            * (h * 12 + conv_dim * 4 + self.cfg.intermediate_size * 2 + val_dim * 4)
-            * 2)
+        let align256 = |bytes: usize| -> usize { bytes.saturating_add(255) & !255 };
+        let arena_bytes = [
+            align256(frames * h * 2) * 5,
+            align256(frames * 4 * h * 2),
+            align256(frames * self.proj.music_embed_dim * 2),
+            align256(h * 2),
+            align256(total_seq * h * 2) * 2,
+            align256(total_seq * conv_dim * 2) * 2,
+            align256(total_seq * val_dim * 2) * 2,
+            align256(total_seq * self.cfg.gdn_num_v_heads * 2) * 4,
+            align256(total_seq * val_dim * 4) * 2,
+            align256(total_seq * 2 * q_tot * 2),
+            align256(total_seq * q_tot * 2) * 3,
+            align256(total_seq * kv_tot * 2) * 2,
+            align256(frames * h * 2) * 3,
+            align256(total_seq * self.cfg.intermediate_size * 2) * 2,
+            align256(frames * ch * 2),
+            align256(frames * ch * 4),
+            1024 * 1024,
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
         .max(32 * 1024 * 1024);
         let arena = ScratchArena::new(&self.ctx, arena_bytes)?;
 
@@ -1409,11 +1439,19 @@ impl DitModel {
         seed: u64,
         steps: Option<usize>,
         shift: f32,
+        full_context: bool,
         continuation: Option<OverlapContinuation<'_>>,
     ) -> DitResult<Vec<f32>> {
         let frames = music_tokens.len();
         let ch = self.cfg.latent_channels;
-        let full_noise = seeded_noise(frames, seed);
+        // Upstream `dit.py:324, 330`: streaming windows draw noise with `WINDOW_FRAMES` (768) rows
+        // and slice `..frames`, matching Threefry2x32's `c_hi = idx + half` counter.
+        let noise_rows = if full_context || frames > WINDOW_FRAMES {
+            frames
+        } else {
+            WINDOW_FRAMES
+        };
+        let full_noise = seeded_noise(noise_rows, seed);
         let init_noise = if full_noise.len() >= frames * ch {
             full_noise
                 .get(..frames * ch)
@@ -1462,9 +1500,10 @@ mod tests {
     fn test_should_format_upstream_dit_text_encoder_prompts() {
         let p = format_dit_prompt_text("Warm piano", Some(110), Some("4"), Some("C major"), 120);
         assert!(p.contains("- bpm: 110\n"));
-        assert!(p.contains("- duration: 120 seconds\n<|endoftext|>"));
+        assert!(p.contains("- duration: 120 seconds\n<|endoftext|>\n"));
         let l = format_dit_lyrics_text(None, "[Instrumental]");
         assert!(l.starts_with("# Languages\nzxx\n"));
+        assert!(l.ends_with("<|endoftext|>\n"));
     }
 
     #[test]
@@ -1575,7 +1614,7 @@ mod tests {
         if let Ok(model) = model {
             let tokens = vec![1u32, 5, 12, 3, 8, 2];
             let prefix = vec![bf16::from_f32(0.05); 3 * cfg.hidden_size];
-            let out = model.generate_window(&tokens, &prefix, 3, 42, Some(3), 1.0, None);
+            let out = model.generate_window(&tokens, &prefix, 3, 42, Some(3), 1.0, false, None);
             assert!(out.is_ok());
             if let Ok(latents) = out {
                 assert_eq!(latents.len(), tokens.len() * cfg.latent_channels);
