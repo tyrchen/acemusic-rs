@@ -189,11 +189,14 @@ pub struct SharedConfig {
 
 impl SharedConfig {
     /// Wraps an initial validated [`RuntimeConfig`].
-    #[must_use]
-    pub fn new(initial: RuntimeConfig) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Validation`] if `initial` violates bounds checks.
+    pub fn new(initial: RuntimeConfig) -> CoreResult<Self> {
+        initial.validate_bounds()?;
+        Ok(Self {
             inner: Arc::new(ArcSwap::from_pointee(initial)),
-        }
+        })
     }
 
     /// Loads a lock-free snapshot of the current configuration.
@@ -253,12 +256,15 @@ requestTimeoutSecs: 300
     #[test]
     fn test_should_swap_shared_config_lock_free() {
         let shared = SharedConfig::new(RuntimeConfig::default());
-        assert_eq!(shared.load().port, DEFAULT_PORT);
-        let updated = RuntimeConfig {
-            port: 24_000,
-            ..RuntimeConfig::default()
-        };
-        assert!(shared.replace(updated).is_ok());
-        assert_eq!(shared.load().port, 24_000);
+        assert!(shared.is_ok());
+        if let Ok(shared) = shared {
+            assert_eq!(shared.load().port, DEFAULT_PORT);
+            let updated = RuntimeConfig {
+                port: 24_000,
+                ..RuntimeConfig::default()
+            };
+            assert!(shared.replace(updated).is_ok());
+            assert_eq!(shared.load().port, 24_000);
+        }
     }
 }

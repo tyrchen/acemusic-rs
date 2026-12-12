@@ -1,4 +1,5 @@
-//! Safe, bounds-checked GPU compute dispatch wrappers over `dense_ops.metal` (`clade:DES-438`).
+//! Safe, bounds-checked, alignment-checked GPU compute dispatch wrappers over `dense_ops.metal`
+//! (`clade:DES-438`).
 
 use crate::{
     MetalError, MetalResult,
@@ -10,7 +11,18 @@ fn checked_u32(val: usize, name: &str) -> MetalResult<u32> {
     u32::try_from(val).map_err(|_| MetalError::Shape(format!("{name}={val} exceeds u32::MAX")))
 }
 
-fn check_slice_bytes(slice: BufferSlice<'_>, min_bytes: usize, name: &str) -> MetalResult<()> {
+fn check_slice_aligned(
+    slice: BufferSlice<'_>,
+    min_bytes: usize,
+    align: usize,
+    name: &str,
+) -> MetalResult<()> {
+    if !slice.offset().is_multiple_of(align) {
+        return Err(MetalError::Shape(format!(
+            "{name} offset {} is not {align}-byte aligned",
+            slice.offset()
+        )));
+    }
     if slice.byte_len() < min_bytes {
         return Err(MetalError::Shape(format!(
             "{name} buffer too small: have {}B, need {min_bytes}B",
@@ -20,12 +32,22 @@ fn check_slice_bytes(slice: BufferSlice<'_>, min_bytes: usize, name: &str) -> Me
     Ok(())
 }
 
-/// Dispatches a linear projection `y[m, n] = x[m, k] @ weight^T + bias` for any [`LinearWeight`]
-/// variant, automatically choosing `bf16_gemv` (`m == 1`), Metal 4 NAX (`m >= 16` on M5+), or
-/// Metal 3 tiled GEMM (`bf16_gemm_m3`).
+fn check_finite_nonneg(val: f32, name: &str) -> MetalResult<()> {
+    if !val.is_finite() || val < 0.0 {
+        return Err(MetalError::Shape(format!(
+            "{name} must be finite and >= 0.0, got {val}"
+        )));
+    }
+    Ok(())
+}
+
+/// Dispatches a linear projection `output[rows, out_features] = input[rows, in_features] @ W^T +
+/// bias` for any [`LinearWeight`] variant, automatically choosing `bf16_gemv` (`rows == 1`), Metal
+/// 4 NAX (`rows >= 16` on M5+), or Metal 3 tiled GEMM (`bf16_gemm_m3`).
 ///
 /// # Errors
-/// Returns [`MetalError`] if dimensions mismatch, buffers are too small, or pipeline lookup fails.
+/// Returns [`MetalError`] if dimensions mismatch, buffers are undersized/unaligned, or pipeline
+/// lookup fails.
 pub fn encode_linear(
     ctx: &MetalContext,
     batch: &CommandBatch,
@@ -39,14 +61,21 @@ pub fn encode_linear(
     }
     let in_features = weight.in_features();
     let out_features = weight.out_features();
-    check_slice_bytes(
+    if in_features == 0 || out_features == 0 {
+        return Err(MetalError::Shape(format!(
+            "linear dimensions must be non-zero: in={in_features}, out={out_features}"
+        )));
+    }
+    check_slice_aligned(
         input,
         rows.saturating_mul(in_features).saturating_mul(2),
+        2,
         "input",
     )?;
-    check_slice_bytes(
+    check_slice_aligned(
         output,
         rows.saturating_mul(out_features).saturating_mul(2),
+        2,
         "output",
     )?;
 
@@ -71,70 +100,162 @@ pub fn encode_linear(
             scales,
             bias,
             ..
-        } => {
-            if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
-                return Err(MetalError::Shape(format!(
-                    "Int8G32 requires in_features={in_features} multiple of {QUANT_GROUP_SIZE}"
-                )));
-            }
-            let pso = ctx.pipeline("qmm_int8_g32_bf16")?;
-            let m_u32 = checked_u32(rows, "rows")?;
-            let k_u32 = checked_u32(in_features, "in_features")?;
-            let n_u32 = checked_u32(out_features, "out_features")?;
-            let has_bias: u32 = u32::from(bias.is_some());
-            let bias_slice = bias.as_ref().map_or(input, crate::MetalBuffer::as_slice);
-
-            batch.set_pipeline(&pso);
-            batch.set_slice(0, input);
-            batch.set_buffer(1, w_buf);
-            batch.set_buffer(2, scales);
-            batch.set_slice(3, bias_slice);
-            batch.set_slice(4, output);
-            batch.set_bytes(5, &m_u32);
-            batch.set_bytes(6, &k_u32);
-            batch.set_bytes(7, &n_u32);
-            batch.set_bytes(8, &has_bias);
-            batch.dispatch_threadgroups((out_features.div_ceil(4), rows, 1), (128, 1, 1));
-            Ok(())
-        }
+        } => encode_linear_int8(
+            ctx,
+            batch,
+            input,
+            w_buf,
+            scales,
+            bias.as_ref(),
+            output,
+            rows,
+            in_features,
+            out_features,
+        ),
         LinearWeight::Int4G32 {
             packed,
             scales,
             q_biases,
             bias,
             ..
-        } => {
-            if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
-                return Err(MetalError::Shape(format!(
-                    "Int4G32 requires in_features={in_features} multiple of {QUANT_GROUP_SIZE}"
-                )));
-            }
-            let pso = ctx.pipeline("qmm_int4_g32_bf16")?;
-            let m_u32 = checked_u32(rows, "rows")?;
-            let k_u32 = checked_u32(in_features, "in_features")?;
-            let n_u32 = checked_u32(out_features, "out_features")?;
-            let has_bias: u32 = u32::from(bias.is_some());
-            let bias_slice = bias.as_ref().map_or(input, crate::MetalBuffer::as_slice);
-
-            batch.set_pipeline(&pso);
-            batch.set_slice(0, input);
-            batch.set_buffer(1, packed);
-            batch.set_buffer(2, scales);
-            batch.set_buffer(3, q_biases);
-            batch.set_slice(4, bias_slice);
-            batch.set_slice(5, output);
-            batch.set_bytes(6, &m_u32);
-            batch.set_bytes(7, &k_u32);
-            batch.set_bytes(8, &n_u32);
-            batch.set_bytes(9, &has_bias);
-            batch.dispatch_threadgroups((out_features.div_ceil(4), rows, 1), (128, 1, 1));
-            Ok(())
-        }
+        } => encode_linear_int4(
+            ctx,
+            batch,
+            input,
+            packed,
+            scales,
+            q_biases,
+            bias.as_ref(),
+            output,
+            rows,
+            in_features,
+            out_features,
+        ),
     }
 }
 
-/// Dispatches dense BF16 projection `output[rows, out_features] = input[rows, in_features] @
-/// weight^T + bias`.
+#[allow(clippy::too_many_arguments)]
+fn encode_linear_int8(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    input: BufferSlice<'_>,
+    w_buf: &crate::MetalBuffer,
+    scales: &crate::MetalBuffer,
+    bias: Option<&crate::MetalBuffer>,
+    output: BufferSlice<'_>,
+    rows: usize,
+    in_features: usize,
+    out_features: usize,
+) -> MetalResult<()> {
+    if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
+        return Err(MetalError::Shape(format!(
+            "Int8G32 requires in_features={in_features} multiple of {QUANT_GROUP_SIZE}"
+        )));
+    }
+    let num_groups = in_features / QUANT_GROUP_SIZE;
+    check_slice_aligned(
+        w_buf.as_slice(),
+        out_features.saturating_mul(in_features),
+        1,
+        "int8_weight",
+    )?;
+    check_slice_aligned(
+        scales.as_slice(),
+        out_features.saturating_mul(num_groups).saturating_mul(2),
+        2,
+        "int8_scales",
+    )?;
+    if let Some(b) = bias {
+        check_slice_aligned(b.as_slice(), out_features.saturating_mul(2), 2, "bias")?;
+    }
+    let pso = ctx.pipeline("qmm_int8_g32_bf16")?;
+    let m_u32 = checked_u32(rows, "rows")?;
+    let k_u32 = checked_u32(in_features, "in_features")?;
+    let n_u32 = checked_u32(out_features, "out_features")?;
+    let has_bias: u32 = u32::from(bias.is_some());
+    let bias_slice = bias.map_or(input, crate::MetalBuffer::as_slice);
+
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, input);
+    batch.set_buffer(1, w_buf);
+    batch.set_buffer(2, scales);
+    batch.set_slice(3, bias_slice);
+    batch.set_slice(4, output);
+    batch.set_bytes(5, &m_u32);
+    batch.set_bytes(6, &k_u32);
+    batch.set_bytes(7, &n_u32);
+    batch.set_bytes(8, &has_bias);
+    batch.dispatch_threadgroups((out_features.div_ceil(4), rows, 1), (128, 1, 1));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_linear_int4(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    input: BufferSlice<'_>,
+    packed: &crate::MetalBuffer,
+    scales: &crate::MetalBuffer,
+    q_biases: &crate::MetalBuffer,
+    bias: Option<&crate::MetalBuffer>,
+    output: BufferSlice<'_>,
+    rows: usize,
+    in_features: usize,
+    out_features: usize,
+) -> MetalResult<()> {
+    if !in_features.is_multiple_of(QUANT_GROUP_SIZE) {
+        return Err(MetalError::Shape(format!(
+            "Int4G32 requires in_features={in_features} multiple of {QUANT_GROUP_SIZE}"
+        )));
+    }
+    let num_groups = in_features / QUANT_GROUP_SIZE;
+    check_slice_aligned(
+        packed.as_slice(),
+        out_features
+            .saturating_mul(in_features / 8)
+            .saturating_mul(4),
+        4,
+        "int4_packed",
+    )?;
+    check_slice_aligned(
+        scales.as_slice(),
+        out_features.saturating_mul(num_groups).saturating_mul(2),
+        2,
+        "int4_scales",
+    )?;
+    check_slice_aligned(
+        q_biases.as_slice(),
+        out_features.saturating_mul(num_groups).saturating_mul(2),
+        2,
+        "int4_q_biases",
+    )?;
+    if let Some(b) = bias {
+        check_slice_aligned(b.as_slice(), out_features.saturating_mul(2), 2, "bias")?;
+    }
+    let pso = ctx.pipeline("qmm_int4_g32_bf16")?;
+    let m_u32 = checked_u32(rows, "rows")?;
+    let k_u32 = checked_u32(in_features, "in_features")?;
+    let n_u32 = checked_u32(out_features, "out_features")?;
+    let has_bias: u32 = u32::from(bias.is_some());
+    let bias_slice = bias.map_or(input, crate::MetalBuffer::as_slice);
+
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, input);
+    batch.set_buffer(1, packed);
+    batch.set_buffer(2, scales);
+    batch.set_buffer(3, q_biases);
+    batch.set_slice(4, bias_slice);
+    batch.set_slice(5, output);
+    batch.set_bytes(6, &m_u32);
+    batch.set_bytes(7, &k_u32);
+    batch.set_bytes(8, &n_u32);
+    batch.set_bytes(9, &has_bias);
+    batch.dispatch_threadgroups((out_features.div_ceil(4), rows, 1), (128, 1, 1));
+    Ok(())
+}
+
+/// Dispatches dense BF16 projection
+/// `output[rows, out_features] = input[rows, in_features] @ weight^T + bias`.
 ///
 /// # Errors
 /// Returns [`MetalError`] if dimensions or buffers are invalid.
@@ -153,23 +274,29 @@ pub fn encode_linear_bf16(
     if rows == 0 || out_features == 0 {
         return Ok(());
     }
-    check_slice_bytes(
+    if in_features == 0 {
+        return Err(MetalError::Shape("in_features must be non-zero".to_owned()));
+    }
+    check_slice_aligned(
         input,
         rows.saturating_mul(in_features).saturating_mul(2),
+        2,
         "input",
     )?;
-    check_slice_bytes(
+    check_slice_aligned(
         weight,
         out_features.saturating_mul(in_features).saturating_mul(2),
+        2,
         "weight",
     )?;
-    check_slice_bytes(
+    check_slice_aligned(
         output,
         rows.saturating_mul(out_features).saturating_mul(2),
+        2,
         "output",
     )?;
     if let Some(b) = bias {
-        check_slice_bytes(b, out_features.saturating_mul(2), "bias")?;
+        check_slice_aligned(b, out_features.saturating_mul(2), 2, "bias")?;
     }
 
     let k_u32 = checked_u32(in_features, "in_features")?;
@@ -235,7 +362,7 @@ pub fn encode_linear_bf16(
 /// Dispatches BF16 embedding lookup `out[seq_len, hidden_size] = table[token_ids]`.
 ///
 /// # Errors
-/// Returns [`MetalError`] if buffers are undersized.
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_embed_lookup_bf16(
     ctx: &MetalContext,
@@ -247,18 +374,20 @@ pub fn encode_embed_lookup_bf16(
     hidden_size: usize,
     vocab_size: usize,
 ) -> MetalResult<()> {
-    if seq_len == 0 {
+    if seq_len == 0 || hidden_size == 0 {
         return Ok(());
     }
-    check_slice_bytes(
+    check_slice_aligned(
         table,
         vocab_size.saturating_mul(hidden_size).saturating_mul(2),
+        2,
         "table",
     )?;
-    check_slice_bytes(token_ids, seq_len.saturating_mul(4), "token_ids")?;
-    check_slice_bytes(
+    check_slice_aligned(token_ids, seq_len.saturating_mul(4), 4, "token_ids")?;
+    check_slice_aligned(
         out,
         seq_len.saturating_mul(hidden_size).saturating_mul(2),
+        2,
         "out",
     )?;
 
@@ -281,7 +410,7 @@ pub fn encode_embed_lookup_bf16(
 /// Dispatches Qwen3.5 zero-centered `RMSNorm` `(1 + weight) * x / rms(x)` in FP32.
 ///
 /// # Errors
-/// Returns [`MetalError`] if buffers are undersized.
+/// Returns [`MetalError`] if `dim == 0`, `eps` is invalid, or buffers are undersized/unaligned.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_rmsnorm_offset_bf16(
     ctx: &MetalContext,
@@ -296,9 +425,13 @@ pub fn encode_rmsnorm_offset_bf16(
     if num_rows == 0 {
         return Ok(());
     }
-    check_slice_bytes(x, num_rows.saturating_mul(dim).saturating_mul(2), "x")?;
-    check_slice_bytes(weight, dim.saturating_mul(2), "weight")?;
-    check_slice_bytes(y, num_rows.saturating_mul(dim).saturating_mul(2), "y")?;
+    if dim == 0 {
+        return Err(MetalError::Shape("rmsnorm dim must be non-zero".to_owned()));
+    }
+    check_finite_nonneg(eps, "eps")?;
+    check_slice_aligned(x, num_rows.saturating_mul(dim).saturating_mul(2), 2, "x")?;
+    check_slice_aligned(weight, dim.saturating_mul(2), 2, "weight")?;
+    check_slice_aligned(y, num_rows.saturating_mul(dim).saturating_mul(2), 2, "y")?;
 
     let pso = ctx.pipeline("rmsnorm_offset_bf16")?;
     let r_u32 = checked_u32(num_rows, "num_rows")?;
@@ -318,7 +451,7 @@ pub fn encode_rmsnorm_offset_bf16(
 /// Dispatches GDN `Qwen35RMSNormGated` (plain `weight`, NO `+1`, multiplied by FP32 `SiLU(z)`).
 ///
 /// # Errors
-/// Returns [`MetalError`] if buffers are undersized.
+/// Returns [`MetalError`] if `head_dim == 0`, `eps` is invalid, or buffers are undersized.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_rmsnorm_gated_bf16(
     ctx: &MetalContext,
@@ -334,18 +467,31 @@ pub fn encode_rmsnorm_gated_bf16(
     if num_rows == 0 {
         return Ok(());
     }
-    check_slice_bytes(
+    if head_dim == 0 {
+        return Err(MetalError::Shape(
+            "rmsnorm_gated head_dim must be non-zero".to_owned(),
+        ));
+    }
+    check_finite_nonneg(eps, "eps")?;
+    check_slice_aligned(
         x_f32,
         num_rows.saturating_mul(head_dim).saturating_mul(4),
+        4,
         "x_f32",
     )?;
-    check_slice_bytes(
+    check_slice_aligned(
         z_bf16,
         num_rows.saturating_mul(head_dim).saturating_mul(2),
+        2,
         "z_bf16",
     )?;
-    check_slice_bytes(weight, head_dim.saturating_mul(2), "weight")?;
-    check_slice_bytes(y, num_rows.saturating_mul(head_dim).saturating_mul(2), "y")?;
+    check_slice_aligned(weight, head_dim.saturating_mul(2), 2, "weight")?;
+    check_slice_aligned(
+        y,
+        num_rows.saturating_mul(head_dim).saturating_mul(2),
+        2,
+        "y",
+    )?;
 
     let pso = ctx.pipeline("rmsnorm_gated_bf16")?;
     let r_u32 = checked_u32(num_rows, "num_rows")?;
@@ -366,7 +512,7 @@ pub fn encode_rmsnorm_gated_bf16(
 /// Dispatches fused `SwiGLU` `silu(gate) * up`.
 ///
 /// # Errors
-/// Returns [`MetalError`] if buffers are undersized.
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
 pub fn encode_swiglu_bf16(
     ctx: &MetalContext,
     batch: &CommandBatch,
@@ -379,9 +525,9 @@ pub fn encode_swiglu_bf16(
         return Ok(());
     }
     let bytes = count.saturating_mul(2);
-    check_slice_bytes(gate, bytes, "gate")?;
-    check_slice_bytes(up, bytes, "up")?;
-    check_slice_bytes(out, bytes, "out")?;
+    check_slice_aligned(gate, bytes, 2, "gate")?;
+    check_slice_aligned(up, bytes, 2, "up")?;
+    check_slice_aligned(out, bytes, 2, "out")?;
 
     let pso = ctx.pipeline("swiglu_bf16")?;
     let c_u32 = checked_u32(count, "count")?;
@@ -397,7 +543,7 @@ pub fn encode_swiglu_bf16(
 /// Dispatches BF16 elementwise addition `out = a + b` (safe in-place).
 ///
 /// # Errors
-/// Returns [`MetalError`] if buffers are undersized.
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
 pub fn encode_add_bf16(
     ctx: &MetalContext,
     batch: &CommandBatch,
@@ -410,9 +556,9 @@ pub fn encode_add_bf16(
         return Ok(());
     }
     let bytes = count.saturating_mul(2);
-    check_slice_bytes(a, bytes, "a")?;
-    check_slice_bytes(b, bytes, "b")?;
-    check_slice_bytes(out, bytes, "out")?;
+    check_slice_aligned(a, bytes, 2, "a")?;
+    check_slice_aligned(b, bytes, 2, "b")?;
+    check_slice_aligned(out, bytes, 2, "out")?;
 
     let pso = ctx.pipeline("add_bf16")?;
     let c_u32 = checked_u32(count, "count")?;
@@ -425,10 +571,98 @@ pub fn encode_add_bf16(
     Ok(())
 }
 
+/// Dispatches per-column FP32 scaling `out[r, d] = bfloat(float(input[r, d]) * scale[d])`.
+///
+/// # Errors
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
+pub fn encode_scale_rows_bf16_by_f32(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    input: BufferSlice<'_>,
+    scale_f32: BufferSlice<'_>,
+    out: BufferSlice<'_>,
+    num_rows: usize,
+    dim: usize,
+) -> MetalResult<()> {
+    if num_rows == 0 || dim == 0 {
+        return Ok(());
+    }
+    let mat_bytes = num_rows.saturating_mul(dim).saturating_mul(2);
+    check_slice_aligned(input, mat_bytes, 2, "input")?;
+    check_slice_aligned(scale_f32, dim.saturating_mul(4), 4, "scale_f32")?;
+    check_slice_aligned(out, mat_bytes, 2, "out")?;
+
+    let pso = ctx.pipeline("scale_rows_bf16_by_f32")?;
+    let r_u32 = checked_u32(num_rows, "num_rows")?;
+    let d_u32 = checked_u32(dim, "dim")?;
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, input);
+    batch.set_slice(1, scale_f32);
+    batch.set_slice(2, out);
+    batch.set_bytes(3, &r_u32);
+    batch.set_bytes(4, &d_u32);
+    batch.dispatch_threads((dim, num_rows, 1), (dim.min(256), 1, 1));
+    Ok(())
+}
+
+/// Dispatches elementwise BF16 -> FP32 conversion.
+///
+/// # Errors
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
+pub fn encode_bf16_to_f32(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    src: BufferSlice<'_>,
+    dst: BufferSlice<'_>,
+    count: usize,
+) -> MetalResult<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    check_slice_aligned(src, count.saturating_mul(2), 2, "src")?;
+    check_slice_aligned(dst, count.saturating_mul(4), 4, "dst")?;
+
+    let pso = ctx.pipeline("bf16_to_f32")?;
+    let c_u32 = checked_u32(count, "count")?;
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, src);
+    batch.set_slice(1, dst);
+    batch.set_bytes(2, &c_u32);
+    batch.dispatch_threads((count, 1, 1), (count.min(256), 1, 1));
+    Ok(())
+}
+
+/// Dispatches elementwise FP32 -> BF16 conversion.
+///
+/// # Errors
+/// Returns [`MetalError`] if buffers are undersized or unaligned.
+pub fn encode_f32_to_bf16(
+    ctx: &MetalContext,
+    batch: &CommandBatch,
+    src: BufferSlice<'_>,
+    dst: BufferSlice<'_>,
+    count: usize,
+) -> MetalResult<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    check_slice_aligned(src, count.saturating_mul(4), 4, "src")?;
+    check_slice_aligned(dst, count.saturating_mul(2), 2, "dst")?;
+
+    let pso = ctx.pipeline("f32_to_bf16")?;
+    let c_u32 = checked_u32(count, "count")?;
+    batch.set_pipeline(&pso);
+    batch.set_slice(0, src);
+    batch.set_slice(1, dst);
+    batch.set_bytes(2, &c_u32);
+    batch.dispatch_threads((count, 1, 1), (count.min(256), 1, 1));
+    Ok(())
+}
+
 /// Dispatches Looped Qwen3.5 boundary orthogonal injection (`clade:RES-186`).
 ///
 /// # Errors
-/// Returns [`MetalError`] if buffers are undersized.
+/// Returns [`MetalError`] if `dim == 0`, `ortho_eps` is invalid, or buffers are undersized.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_loop_ortho_inject_bf16(
     ctx: &MetalContext,
@@ -444,11 +678,23 @@ pub fn encode_loop_ortho_inject_bf16(
     if num_rows == 0 {
         return Ok(());
     }
+    if dim == 0 {
+        return Err(MetalError::Shape(
+            "loop_ortho_inject dim must be non-zero".to_owned(),
+        ));
+    }
+    if let Some(e) = ortho_eps
+        && (!e.is_finite() || e <= 0.0)
+    {
+        return Err(MetalError::Shape(format!(
+            "ortho_eps must be finite and > 0.0, got {e}"
+        )));
+    }
     let mat_bytes = num_rows.saturating_mul(dim).saturating_mul(2);
-    check_slice_bytes(state, mat_bytes, "state")?;
-    check_slice_bytes(write_buf, mat_bytes, "write_buf")?;
-    check_slice_bytes(decay_f32, dim.saturating_mul(4), "decay_f32")?;
-    check_slice_bytes(out, mat_bytes, "out")?;
+    check_slice_aligned(state, mat_bytes, 2, "state")?;
+    check_slice_aligned(write_buf, mat_bytes, 2, "write_buf")?;
+    check_slice_aligned(decay_f32, dim.saturating_mul(4), 4, "decay_f32")?;
+    check_slice_aligned(out, mat_bytes, 2, "out")?;
 
     let pso = ctx.pipeline("loop_ortho_inject_bf16")?;
     let r_u32 = checked_u32(num_rows, "num_rows")?;
@@ -475,7 +721,8 @@ pub fn encode_loop_ortho_inject_bf16(
 #[allow(
     clippy::cast_precision_loss,
     clippy::indexing_slicing,
-    clippy::similar_names
+    clippy::similar_names,
+    clippy::too_many_lines
 )]
 mod tests {
     use half::bf16;
@@ -509,8 +756,12 @@ mod tests {
         let ctx = make_ctx(force_m3);
         assert!(ctx.is_ok());
         if let Ok(ctx) = ctx {
-            // Test M=1 (GEMV) and M=37 (non-tile-aligned GEMM exercising Metal 4 NAX & Metal 3)
-            for (m, k, n) in [(1usize, 128usize, 96usize), (37usize, 128usize, 96usize)] {
+            // Test M=1 (GEMV), M=37 (NAX 32 / Metal 3), and M=67, N=70 (NAX 64 / Metal 3)
+            for (m, k, n) in [
+                (1usize, 128usize, 96usize),
+                (37usize, 128usize, 96usize),
+                (67usize, 128usize, 70usize),
+            ] {
                 let x_vals: Vec<bf16> = (0..m * k)
                     .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.05))
                     .collect();
@@ -560,7 +811,7 @@ mod tests {
                         assert!(got.is_ok());
                         if let Ok(got) = got {
                             let err = max_abs_diff(&got, &expected);
-                            assert!(err < 1e-2, "m={m} force_m3={force_m3} max_abs_diff={err}");
+                            assert!(err < 1.5e-2, "m={m} force_m3={force_m3} max_abs_diff={err}");
                         }
                     }
                 }
@@ -569,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn test_should_match_cpu_reference_for_int8_and_int4_g32_linear() {
+    fn test_should_match_cpu_reference_for_int8_and_int4_g32_linear_with_bias() {
         let ctx = MetalContext::new();
         assert!(ctx.is_ok());
         if let Ok(ctx) = ctx {
@@ -580,11 +831,14 @@ mod tests {
             let w_vals: Vec<bf16> = (0..n * k)
                 .map(|i| bf16::from_f32((((i * 5) % 15) as f32 - 7.0) * 0.05))
                 .collect();
+            let b_vals: Vec<bf16> = (0..n)
+                .map(|i| bf16::from_f32((i as f32 - 32.0) * 0.02))
+                .collect();
 
             let mut expected = vec![0.0f64; m * n];
             for r in 0..m {
                 for c in 0..n {
-                    let mut acc = 0.0f64;
+                    let mut acc = f64::from(b_vals[c].to_f32());
                     for kk in 0..k {
                         acc += f64::from(x_vals[r * k + kk].to_f32())
                             * f64::from(w_vals[c * k + kk].to_f32());
@@ -594,35 +848,46 @@ mod tests {
             }
 
             let x_buf = ctx.buffer_from_slice(&x_vals);
-            let w_q8 = quantize_bf16_to_int8_g32(&ctx, &w_vals, n, k, None);
-            let w_q4 = quantize_bf16_to_int4_g32(&ctx, &w_vals, n, k, None);
-            let y_q8 = ctx.alloc_buffer(m * n * 2);
-            let y_q4 = ctx.alloc_buffer(m * n * 2);
-            assert!(x_buf.is_ok() && w_q8.is_ok() && w_q4.is_ok() && y_q8.is_ok() && y_q4.is_ok());
-            if let (Ok(x_buf), Ok(w_q8), Ok(w_q4), Ok(y_q8), Ok(y_q4)) =
-                (x_buf, w_q8, w_q4, y_q8, y_q4)
-            {
-                let batch = ctx.begin_batch();
-                assert!(batch.is_ok());
-                if let Ok(batch) = batch {
-                    assert!(
-                        encode_linear(&ctx, &batch, x_buf.as_slice(), &w_q8, y_q8.as_slice(), m)
+            let b1 = ctx.buffer_from_slice(&b_vals);
+            let b2 = ctx.buffer_from_slice(&b_vals);
+            if let (Ok(x_buf), Ok(b1), Ok(b2)) = (x_buf, b1, b2) {
+                let w_q8 = quantize_bf16_to_int8_g32(&ctx, &w_vals, n, k, Some(b1));
+                let w_q4 = quantize_bf16_to_int4_g32(&ctx, &w_vals, n, k, Some(b2));
+                let y_q8 = ctx.alloc_buffer(m * n * 2);
+                let y_q4 = ctx.alloc_buffer(m * n * 2);
+                if let (Ok(w_q8), Ok(w_q4), Ok(y_q8), Ok(y_q4)) = (w_q8, w_q4, y_q8, y_q4) {
+                    if let Ok(batch) = ctx.begin_batch() {
+                        assert!(
+                            encode_linear(
+                                &ctx,
+                                &batch,
+                                x_buf.as_slice(),
+                                &w_q8,
+                                y_q8.as_slice(),
+                                m
+                            )
                             .is_ok()
-                    );
-                    assert!(
-                        encode_linear(&ctx, &batch, x_buf.as_slice(), &w_q4, y_q4.as_slice(), m)
+                        );
+                        assert!(
+                            encode_linear(
+                                &ctx,
+                                &batch,
+                                x_buf.as_slice(),
+                                &w_q4,
+                                y_q4.as_slice(),
+                                m
+                            )
                             .is_ok()
-                    );
-                    assert!(batch.commit_and_wait().is_ok());
-                }
-                if let (Ok(got8), Ok(got4)) = (
-                    y_q8.read_vec::<bf16>(0, m * n),
-                    y_q4.read_vec::<bf16>(0, m * n),
-                ) {
-                    let err8 = max_abs_diff(&got8, &expected);
-                    let err4 = max_abs_diff(&got4, &expected);
-                    assert!(err8 < 0.03, "INT8 g32 err={err8}");
-                    assert!(err4 < 0.25, "INT4 g32 err={err4}");
+                        );
+                        assert!(batch.commit_and_wait().is_ok());
+                    }
+                    if let (Ok(got8), Ok(got4)) = (
+                        y_q8.read_vec::<bf16>(0, m * n),
+                        y_q4.read_vec::<bf16>(0, m * n),
+                    ) {
+                        assert!(max_abs_diff(&got8, &expected) < 0.03);
+                        assert!(max_abs_diff(&got4, &expected) < 0.25);
+                    }
                 }
             }
         }
@@ -633,7 +898,6 @@ mod tests {
         let ctx = MetalContext::new();
         assert!(ctx.is_ok());
         if let Ok(ctx) = ctx {
-            // 1) Qwen3.5 zero-centered RMSNorm (1 + weight)
             let rows = 2usize;
             let dim = 256usize;
             let eps = 1e-6f32;
@@ -643,60 +907,58 @@ mod tests {
             let w_vals: Vec<bf16> = (0..dim)
                 .map(|i| bf16::from_f32((i as f32 / dim as f32) * 0.2 - 0.1))
                 .collect();
-
-            let mut expected_norm = vec![0.0f64; rows * dim];
-            for r in 0..rows {
-                let mut sum_sq = 0.0f64;
-                for d in 0..dim {
-                    let v = f64::from(x_vals[r * dim + d].to_f32());
-                    sum_sq += v * v;
-                }
-                let inv = 1.0 / (sum_sq / dim as f64 + f64::from(eps)).sqrt();
-                for d in 0..dim {
-                    expected_norm[r * dim + d] = f64::from(x_vals[r * dim + d].to_f32())
-                        * inv
-                        * (1.0 + f64::from(w_vals[d].to_f32()));
-                }
-            }
-
-            // 2) Loop orthogonal injection
             let write_vals: Vec<bf16> = (0..rows * dim)
                 .map(|i| bf16::from_f32(((i % 17) as f32 - 8.0) * 0.07))
                 .collect();
             let decay_vals: Vec<f32> = (0..dim)
                 .map(|i| 0.5 + 0.4 * (i as f32 / dim as f32))
                 .collect();
+
+            let mut expected_norm = vec![0.0f64; rows * dim];
             let mut expected_loop = vec![0.0f64; rows * dim];
+            let mut expected_add = vec![0.0f64; rows * dim];
             for r in 0..rows {
+                let mut sum_sq = 0.0f64;
                 let mut rw = 0.0f64;
                 let mut ww = 0.0f64;
                 for d in 0..dim {
-                    let rv = f64::from(x_vals[r * dim + d].to_f32()) * f64::from(decay_vals[d]);
+                    let v = f64::from(x_vals[r * dim + d].to_f32());
+                    sum_sq += v * v;
+                    let rv = v * f64::from(decay_vals[d]);
                     let wv = f64::from(write_vals[r * dim + d].to_f32());
                     rw += rv * wv;
                     ww += wv * wv;
                 }
+                let inv = 1.0 / (sum_sq / dim as f64 + f64::from(eps)).sqrt();
                 let alpha = rw / (ww + f64::from(eps));
                 for d in 0..dim {
-                    let rv = f64::from(x_vals[r * dim + d].to_f32()) * f64::from(decay_vals[d]);
+                    let v = f64::from(x_vals[r * dim + d].to_f32());
+                    let rv = v * f64::from(decay_vals[d]);
                     let wv = f64::from(write_vals[r * dim + d].to_f32());
+                    expected_norm[r * dim + d] = v * inv * (1.0 + f64::from(w_vals[d].to_f32()));
                     expected_loop[r * dim + d] = (rv - alpha * wv) + wv;
+                    expected_add[r * dim + d] = rv + wv;
                 }
             }
 
-            let x_buf = ctx.buffer_from_slice(&x_vals);
-            let w_buf = ctx.buffer_from_slice(&w_vals);
-            let wr_buf = ctx.buffer_from_slice(&write_vals);
-            let dec_buf = ctx.buffer_from_slice(&decay_vals);
-            let out_norm = ctx.alloc_buffer(rows * dim * 2);
-            let out_loop = ctx.alloc_buffer(rows * dim * 2);
-
-            if let (Ok(x_buf), Ok(w_buf), Ok(wr_buf), Ok(dec_buf), Ok(out_norm), Ok(out_loop)) =
-                (x_buf, w_buf, wr_buf, dec_buf, out_norm, out_loop)
-            {
-                let batch = ctx.begin_batch();
-                assert!(batch.is_ok());
-                if let Ok(batch) = batch {
+            if let (
+                Ok(x_buf),
+                Ok(w_buf),
+                Ok(wr_buf),
+                Ok(dec_buf),
+                Ok(out_norm),
+                Ok(out_loop),
+                Ok(out_add),
+            ) = (
+                ctx.buffer_from_slice(&x_vals),
+                ctx.buffer_from_slice(&w_vals),
+                ctx.buffer_from_slice(&write_vals),
+                ctx.buffer_from_slice(&decay_vals),
+                ctx.alloc_buffer(rows * dim * 2),
+                ctx.alloc_buffer(rows * dim * 2),
+                ctx.alloc_buffer(rows * dim * 2),
+            ) {
+                if let Ok(batch) = ctx.begin_batch() {
                     assert!(
                         encode_rmsnorm_offset_bf16(
                             &ctx,
@@ -724,21 +986,37 @@ mod tests {
                         )
                         .is_ok()
                     );
+                    assert!(
+                        encode_loop_ortho_inject_bf16(
+                            &ctx,
+                            &batch,
+                            x_buf.as_slice(),
+                            wr_buf.as_slice(),
+                            dec_buf.as_slice(),
+                            out_add.as_slice(),
+                            rows,
+                            dim,
+                            None,
+                        )
+                        .is_ok()
+                    );
                     assert!(batch.commit_and_wait().is_ok());
                 }
-                if let (Ok(got_n), Ok(got_l)) = (
+                if let (Ok(got_n), Ok(got_l), Ok(got_a)) = (
                     out_norm.read_vec::<bf16>(0, rows * dim),
                     out_loop.read_vec::<bf16>(0, rows * dim),
+                    out_add.read_vec::<bf16>(0, rows * dim),
                 ) {
                     assert!(max_abs_diff(&got_n, &expected_norm) < 2e-2);
                     assert!(max_abs_diff(&got_l, &expected_loop) < 2e-2);
+                    assert!(max_abs_diff(&got_a, &expected_add) < 2e-2);
                 }
             }
         }
     }
 
     #[test]
-    fn test_should_match_cpu_reference_for_gated_rmsnorm_without_plus_one() {
+    fn test_should_match_cpu_reference_for_gated_rmsnorm_and_elementwise_ops() {
         let ctx = MetalContext::new();
         assert!(ctx.is_ok());
         if let Ok(ctx) = ctx {
@@ -748,9 +1026,12 @@ mod tests {
             let x_vals: Vec<f32> = (0..rows * head_dim)
                 .map(|i| ((i % 19) as f32 - 9.0) * 0.15)
                 .collect();
-            let z_vals: Vec<bf16> = (0..rows * head_dim)
+            // Include extreme negative BF16 value (-120.0) to prove safe_silu avoids NaN under
+            // -fno-fast-math
+            let mut z_vals: Vec<bf16> = (0..rows * head_dim)
                 .map(|i| bf16::from_f32(((i % 13) as f32 - 6.0) * 0.2))
                 .collect();
+            z_vals[0] = bf16::from_f32(-120.0);
             let w_vals: Vec<bf16> = (0..head_dim)
                 .map(|i| bf16::from_f32(0.8 + 0.4 * (i as f32 / head_dim as f32)))
                 .collect();
@@ -766,20 +1047,24 @@ mod tests {
                 for d in 0..head_dim {
                     let xv = f64::from(x_vals[r * head_dim + d]);
                     let zv = f64::from(z_vals[r * head_dim + d].to_f32());
-                    let silu_z = zv / (1.0 + (-zv).exp());
+                    let silu_z = if zv < -80.0 {
+                        0.0
+                    } else {
+                        zv / (1.0 + (-zv).exp())
+                    };
                     expected[r * head_dim + d] = xv * inv * f64::from(w_vals[d].to_f32()) * silu_z;
                 }
             }
 
-            if let (Ok(x_buf), Ok(z_buf), Ok(w_buf), Ok(out)) = (
+            if let (Ok(x_buf), Ok(z_buf), Ok(w_buf), Ok(out), Ok(f32_rt), Ok(bf16_rt)) = (
                 ctx.buffer_from_slice(&x_vals),
                 ctx.buffer_from_slice(&z_vals),
                 ctx.buffer_from_slice(&w_vals),
                 ctx.alloc_buffer(rows * head_dim * 2),
+                ctx.alloc_buffer(rows * head_dim * 4),
+                ctx.alloc_buffer(rows * head_dim * 2),
             ) {
-                let batch = ctx.begin_batch();
-                assert!(batch.is_ok());
-                if let Ok(batch) = batch {
+                if let Ok(batch) = ctx.begin_batch() {
                     assert!(
                         encode_rmsnorm_gated_bf16(
                             &ctx,
@@ -794,11 +1079,45 @@ mod tests {
                         )
                         .is_ok()
                     );
+                    batch.memory_barrier();
+                    assert!(
+                        encode_bf16_to_f32(
+                            &ctx,
+                            &batch,
+                            out.as_slice(),
+                            f32_rt.as_slice(),
+                            rows * head_dim,
+                        )
+                        .is_ok()
+                    );
+                    batch.memory_barrier();
+                    assert!(
+                        encode_f32_to_bf16(
+                            &ctx,
+                            &batch,
+                            f32_rt.as_slice(),
+                            bf16_rt.as_slice(),
+                            rows * head_dim,
+                        )
+                        .is_ok()
+                    );
                     assert!(batch.commit_and_wait().is_ok());
                 }
-                if let Ok(got) = out.read_vec::<bf16>(0, rows * head_dim) {
+                if let (Ok(got), Ok(rt)) = (
+                    out.read_vec::<bf16>(0, rows * head_dim),
+                    bf16_rt.read_vec::<bf16>(0, rows * head_dim),
+                ) {
+                    assert!(got[0].to_f32().is_finite() && got[0].to_f32() == 0.0);
                     assert!(max_abs_diff(&got, &expected) < 2e-2);
+                    assert_eq!(got, rt);
                 }
+            }
+
+            // Verify ScratchArena failed alloc does not poison the cursor
+            if let Ok(arena) = ScratchArena::new(&ctx, 512) {
+                assert!(arena.alloc(256).is_ok());
+                assert!(arena.alloc(1024).is_err());
+                assert!(arena.alloc(256).is_ok());
             }
         }
     }

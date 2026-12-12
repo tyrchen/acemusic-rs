@@ -2,15 +2,12 @@
 //! [`BufferSlice`], [`ScratchArena`], [`CommandBatch`], and [`InflightBatch`] (`clade:DES-438`).
 
 use std::{
-    collections::HashMap,
     ffi::c_void,
     ptr::NonNull,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
+use dashmap::DashMap;
 use dispatch2::DispatchData;
 use half::{bf16, f16};
 use objc2::{rc::Retained, runtime::ProtocolObject, sel};
@@ -57,7 +54,7 @@ pub struct MetalContext {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    pipelines: Mutex<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+    pipelines: DashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>,
     metallib_bytes: usize,
     supports_nax: bool,
     supports_residency_sets: bool,
@@ -105,7 +102,7 @@ impl MetalContext {
             .ok_or_else(|| MetalError::Init("failed to create MTLCommandQueue".to_owned()))?;
 
         let name = device.name().to_string();
-        let prefer_metal4 = allow_metal4 && (name.contains("M5") || name.contains("M6"));
+        let prefer_metal4 = allow_metal4 && is_apple_m5_or_newer(&name);
 
         let (library, metallib_bytes) = Self::load_compatible_library(&device, prefer_metal4)?;
 
@@ -122,7 +119,7 @@ impl MetalContext {
             device,
             queue,
             library,
-            pipelines: Mutex::new(HashMap::new()),
+            pipelines: DashMap::new(),
             metallib_bytes,
             supports_nax,
             supports_residency_sets,
@@ -275,12 +272,8 @@ impl MetalContext {
         &self,
         name: &str,
     ) -> MetalResult<Retained<ProtocolObject<dyn MTLComputePipelineState>>> {
-        let mut guard = self
-            .pipelines
-            .lock()
-            .map_err(|_| MetalError::Init("pipeline mutex poisoned".to_owned()))?;
-        if let Some(p) = guard.get(name) {
-            return Ok(p.clone());
+        if let Some(existing) = self.pipelines.get(name) {
+            return Ok(existing.value().clone());
         }
         let func = self
             .library
@@ -290,7 +283,7 @@ impl MetalContext {
             .device
             .newComputePipelineStateWithFunction_error(&func)
             .map_err(|e| MetalError::Init(format!("pipeline compile failed for '{name}': {e}")))?;
-        guard.insert(name.to_owned(), pso.clone());
+        self.pipelines.insert(name.to_owned(), pso.clone());
         Ok(pso)
     }
 
@@ -558,7 +551,9 @@ impl MetalResidencySet {
     }
 
     /// Commits registered allocations and requests GPU residency.
-    pub fn commit_and_request(&self) {
+    ///
+    /// Takes `&mut self` to uphold exclusive access to `MTLResidencySet` mutation.
+    pub fn commit_and_request(&mut self) {
         if let Some(set) = &self.set {
             set.commit();
             set.requestResidency();
@@ -599,12 +594,17 @@ impl std::fmt::Debug for ScratchArena {
 }
 
 impl ScratchArena {
-    /// Allocates a new scratch arena of `capacity_bytes` in unified memory.
+    /// Allocates a new scratch arena rounded up to a 256-byte multiple in unified memory.
     ///
     /// # Errors
-    /// Returns [`MetalError::Init`] if allocation fails.
+    /// Returns [`MetalError::Init`] if allocation fails or capacity overflows.
     pub fn new(ctx: &MetalContext, capacity_bytes: usize) -> MetalResult<Self> {
-        let buffer = ctx.alloc_buffer(capacity_bytes)?;
+        let rounded = capacity_bytes
+            .max(256)
+            .checked_add(255)
+            .map(|v| v & !255)
+            .ok_or_else(|| MetalError::Shape("ScratchArena capacity overflow".to_owned()))?;
+        let buffer = ctx.alloc_buffer(rounded)?;
         Ok(Self {
             buffer,
             cursor: AtomicUsize::new(0),
@@ -616,7 +616,8 @@ impl ScratchArena {
         self.cursor.store(0, Ordering::Release);
     }
 
-    /// Allocates a 256-byte aligned [`BufferSlice`] of `byte_len` bytes.
+    /// Allocates a 256-byte aligned [`BufferSlice`] of `byte_len` bytes without poisoning the
+    /// bump cursor on capacity exhaustion.
     ///
     /// # Errors
     /// Returns [`MetalError::Shape`] if capacity is exceeded.
@@ -626,17 +627,29 @@ impl ScratchArena {
             .checked_add(255)
             .map(|v| v & !255)
             .ok_or_else(|| MetalError::Shape("ScratchArena alignment overflow".to_owned()))?;
-        let offset = self.cursor.fetch_add(aligned, Ordering::AcqRel);
-        let end = offset
-            .checked_add(aligned)
-            .ok_or_else(|| MetalError::Shape("ScratchArena offset overflow".to_owned()))?;
-        if end > self.buffer.byte_len() {
-            return Err(MetalError::Shape(format!(
-                "ScratchArena exhausted: requested {byte_len}B at offset {offset}B > cap {}B",
-                self.buffer.byte_len()
-            )));
+        let cap = self.buffer.byte_len();
+
+        let mut offset = self.cursor.load(Ordering::Acquire);
+        loop {
+            let end = offset
+                .checked_add(aligned)
+                .ok_or_else(|| MetalError::Shape("ScratchArena offset overflow".to_owned()))?;
+            if end > cap {
+                return Err(MetalError::Shape(format!(
+                    "ScratchArena exhausted: requested {byte_len}B at offset {offset}B > cap \
+                     {cap}B"
+                )));
+            }
+            match self.cursor.compare_exchange_weak(
+                offset,
+                end,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return BufferSlice::new(&self.buffer, offset, requested),
+                Err(actual) => offset = actual,
+            }
         }
-        BufferSlice::new(&self.buffer, offset, requested)
     }
 
     /// Allocates space for `count` elements of `T`.
@@ -727,11 +740,13 @@ impl CommandBatch {
         }
     }
 
-    pub(crate) fn set_bytes<T: Copy>(&self, index: usize, val: &T) {
+    pub(crate) fn set_bytes<T: PodElement>(&self, index: usize, val: &T) {
+        const { assert!(std::mem::size_of::<T>() > 0 && std::mem::size_of::<T>() <= 4096) };
         let Some(ptr) = NonNull::new(std::ptr::from_ref(val).cast::<c_void>().cast_mut()) else {
             return;
         };
-        // SAFETY: `val` is `Copy` and Metal copies `size_of::<T>()` bytes immediately during call.
+        // SAFETY: `T: PodElement` has no padding bytes and Metal copies `size_of::<T>()` bytes
+        // immediately during the call.
         unsafe {
             self.enc
                 .setBytes_length_atIndex(ptr, std::mem::size_of::<T>(), index);
@@ -809,4 +824,17 @@ impl Drop for CommandBatch {
             self.ended = true;
         }
     }
+}
+
+/// Parses Apple Silicon generation from GPU name (e.g. `"Apple M5 Pro"` -> `true`, `"Apple M4"` ->
+/// `false`).
+fn is_apple_m5_or_newer(device_name: &str) -> bool {
+    for token in device_name.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('M')
+            && let Ok(gen_num) = rest.parse::<u32>()
+        {
+            return gen_num >= 5;
+        }
+    }
+    false
 }

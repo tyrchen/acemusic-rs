@@ -3,7 +3,8 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use std::{
-    fs,
+    fs::{self, File},
+    io::{ErrorKind, Read as _},
     path::{Component, Path, PathBuf},
 };
 
@@ -13,6 +14,9 @@ use crate::{
     error::{CoreError, CoreResult},
     types::{LoopDepth, WeightPrecision},
 };
+
+/// Maximum JSON config file size read during manifest discovery (1 MiB).
+const MAX_CONFIG_JSON_BYTES: u64 = 1024 * 1024;
 
 /// Top-level `config.json` from `ACE-Music/ACE-Music-V1-Flash`.
 #[derive(Debug, Clone, Deserialize)]
@@ -153,11 +157,32 @@ pub fn safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<PathBu
     Ok(canon)
 }
 
+fn optional_safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<Option<PathBuf>> {
+    match safe_join_canonical(allowed_root, rel) {
+        Ok(p) => Ok(Some(p)),
+        Err(CoreError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> CoreResult<T> {
-    let bytes = fs::read(path).map_err(|source| CoreError::Io {
+    let file = File::open(path).map_err(|source| CoreError::Io {
         path: path.to_path_buf(),
         source,
     })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_JSON_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| CoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_CONFIG_JSON_BYTES {
+        return Err(CoreError::Manifest(format!(
+            "config JSON '{}' exceeds {MAX_CONFIG_JSON_BYTES} bytes",
+            path.display()
+        )));
+    }
     serde_json::from_slice(&bytes).map_err(|source| CoreError::Json {
         path: path.to_path_buf(),
         source,
@@ -203,17 +228,32 @@ impl ModelManifest {
         let loop_cfg_path =
             safe_join_canonical(&root_canon, &Path::new(lm_folder).join("loop/config.json"))?;
         let loop_config: LoopBoundaryConfig = read_json(&loop_cfg_path)?;
-        let loop_initial_state = safe_join_canonical(
+        if loop_config.injection == "orthoinj" {
+            match loop_config.ortho_eps {
+                Some(e) if e.is_finite() && e > 0.0 => {}
+                other => {
+                    return Err(CoreError::Manifest(format!(
+                        "orthoinj requires finite positive ortho_eps, got {other:?}"
+                    )));
+                }
+            }
+        }
+        let loop_initial_state = optional_safe_join_canonical(
             &root_canon,
             &Path::new(lm_folder).join("loop/initial_state.safetensors"),
-        )
-        .ok();
+        )?;
 
         let drafter_weights =
-            safe_join_canonical(&root_canon, Path::new("drafter/model.safetensors")).ok();
+            optional_safe_join_canonical(&root_canon, Path::new("drafter/model.safetensors"))?;
 
         let dit_weights = safe_join_canonical(&root_canon, Path::new("dit/weights.safetensors"))?;
         let dit_tokenizer_dir = safe_join_canonical(&root_canon, Path::new("dit/tokenizer"))?;
+        if !dit_tokenizer_dir.is_dir() {
+            return Err(CoreError::Manifest(format!(
+                "dit/tokenizer '{}' is not a directory",
+                dit_tokenizer_dir.display()
+            )));
+        }
         let dit_cfg_path = safe_join_canonical(&root_canon, Path::new("dit/config.json"))?;
         let dit_config: DitConfig = read_json(&dit_cfg_path)?;
         if dit_config.patch_size != 1 {
@@ -227,10 +267,19 @@ impl ModelManifest {
             safe_join_canonical(&root_canon, Path::new("decoder/weights.safetensors"))?;
         let decoder_cfg_path = safe_join_canonical(&root_canon, Path::new("decoder/config.json"))?;
         let decoder_config: DecoderConfig = read_json(&decoder_cfg_path)?;
-        if decoder_config.latent_channels != 128 || decoder_config.fft_size != 4096 {
+        if decoder_config.latent_channels != 128
+            || decoder_config.fft_size != 4096
+            || decoder_config.hop_size == 0
+            || decoder_config.chunk_frames == 0
+            || decoder_config.chunk_overlap >= decoder_config.chunk_frames
+        {
             return Err(CoreError::Manifest(format!(
-                "unexpected decoder config: latent_channels={} fft_size={}",
-                decoder_config.latent_channels, decoder_config.fft_size
+                "unexpected decoder config: latent_channels={} fft_size={} hop={} chunk={}/{}",
+                decoder_config.latent_channels,
+                decoder_config.fft_size,
+                decoder_config.hop_size,
+                decoder_config.chunk_frames,
+                decoder_config.chunk_overlap
             )));
         }
 
@@ -257,31 +306,15 @@ fn resolve_lm_dir(
     root: &Path,
     preferred: WeightPrecision,
 ) -> CoreResult<(&'static str, WeightPrecision)> {
-    let candidates: &[(&str, WeightPrecision)] = match preferred {
-        WeightPrecision::Int4 => &[
-            ("lm-int4", WeightPrecision::Int4),
-            ("lm", WeightPrecision::Bf16),
-            ("lm-int8", WeightPrecision::Int8),
-        ],
-        WeightPrecision::Int8 => &[
-            ("lm-int8", WeightPrecision::Int8),
-            ("lm", WeightPrecision::Bf16),
-            ("lm-int4", WeightPrecision::Int4),
-        ],
-        WeightPrecision::Bf16 => &[
-            ("lm", WeightPrecision::Bf16),
-            ("lm-int8", WeightPrecision::Int8),
-            ("lm-int4", WeightPrecision::Int4),
-        ],
-    };
-
-    for &(folder, prec) in candidates {
-        if root.join(folder).join("model.safetensors").is_file() {
-            return Ok((folder, prec));
-        }
+    // Prefer the canonical BF16 `lm/` checkpoint on Apple Silicon so the native Metal runtime can
+    // quantize directly on load into its unified group-32 INT4/INT8 GPU layout without depending on
+    // vLLM compressed-tensors packing.
+    let _ = preferred;
+    if root.join("lm").join("model.safetensors").is_file() {
+        return Ok(("lm", WeightPrecision::Bf16));
     }
     Err(CoreError::Manifest(
-        "no language model directory (lm/, lm-int8/, or lm-int4/) found".to_owned(),
+        "required BF16 language model directory (lm/model.safetensors) not found".to_owned(),
     ))
 }
 
@@ -345,6 +378,31 @@ mod tests {
             assert!(matches!(err, Err(CoreError::InvalidPath { .. })));
             let err_abs = safe_join_canonical(dir.path(), Path::new("/etc/passwd"));
             assert!(matches!(err_abs, Err(CoreError::InvalidPath { .. })));
+        }
+    }
+
+    #[test]
+    fn test_should_reject_symlink_escaping_model_root() {
+        let root = tempdir();
+        let outside = tempdir();
+        assert!(root.is_ok() && outside.is_ok());
+        if let (Ok(root), Ok(outside)) = (root, outside) {
+            assert!(create_mock_model_tree(root.path()).is_ok());
+            let secret = outside.path().join("outside.safetensors");
+            assert!(fs::write(&secret, b"outside").is_ok());
+            assert!(fs::create_dir_all(root.path().join("drafter")).is_ok());
+            #[cfg(unix)]
+            {
+                assert!(
+                    std::os::unix::fs::symlink(
+                        &secret,
+                        root.path().join("drafter/model.safetensors")
+                    )
+                    .is_ok()
+                );
+                let err = ModelManifest::load(root.path(), WeightPrecision::Int4, LoopDepth::Two);
+                assert!(matches!(err, Err(CoreError::InvalidPath { .. })));
+            }
         }
     }
 }

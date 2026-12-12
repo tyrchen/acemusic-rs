@@ -1,8 +1,6 @@
 [package]
 name = "ace-music-rs-server"
-description = """
-
-"""
+description = "Local loopback HTTP/SSE serving daemon for ace-music-rs on native Apple Metal 3/4."
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

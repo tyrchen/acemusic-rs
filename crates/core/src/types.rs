@@ -306,16 +306,17 @@ impl Lyrics {
     }
 
     /// Normalizes empty or section-header-only lyrics into `"[Instrumental]"` matching upstream
-    /// `vendors/ACE-Music-V1-Flash/acemusic/lm/contract.py:57-80`.
+    /// `vendors/ACE-Music-V1-Flash/acemusic/lm/contract.py:41-65`.
     #[must_use]
     pub fn normalized(&self) -> String {
-        let trimmed = self.0.trim();
+        let normalized_nl = self.0.replace("\r\n", "\n").replace('\r', "\n");
+        let trimmed = normalized_nl.trim();
         if trimmed.is_empty() {
             return "[Instrumental]".to_owned();
         }
         let has_sung_line = trimmed.lines().any(|line| {
             let l = line.trim();
-            !(l.is_empty() || l.starts_with('[') && l.ends_with(']'))
+            !l.is_empty() && !is_tag_only_line(l)
         });
         if has_sung_line {
             trimmed.to_owned()
@@ -404,22 +405,52 @@ impl fmt::Display for Stage {
     }
 }
 
+/// Returns `true` if `line` consists exclusively of one or more bracketed tags `[...]` separated
+/// only by whitespace (e.g. `"[00:12] [Chorus]"`), with no sung text outside brackets.
+fn is_tag_only_line(line: &str) -> bool {
+    let mut rest = line.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix('[') else {
+            return false;
+        };
+        let Some(close_idx) = after_open.find(']') else {
+            return false;
+        };
+        if close_idx == 0 {
+            return false;
+        }
+        rest = after_open.get(close_idx + 1..).unwrap_or("").trim_start();
+    }
+    true
+}
+
+fn validate_finite_f32(val: f32) -> Result<(), validator::ValidationError> {
+    if val.is_finite() {
+        Ok(())
+    } else {
+        Err(validator::ValidationError::new("non_finite"))
+    }
+}
+
 /// Per-stage token sampling hyperparameters validated against upstream bounds (`clade:RES-186`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Validate, TypedBuilder)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
 pub struct SamplingParams {
     /// Softmax temperature in `[0.05, 2.0]`.
-    #[validate(range(min = 0.05, max = 2.0))]
+    #[validate(range(min = 0.05, max = 2.0), custom(function = "validate_finite_f32"))]
     pub temperature: f32,
     /// Exact top-k truncation count in `1..=1000`.
     #[validate(range(min = 1, max = 1000))]
     pub top_k: usize,
     /// Nucleus top-p threshold in `[0.01, 1.0]`.
-    #[validate(range(min = 0.01, max = 1.0))]
+    #[validate(range(min = 0.01, max = 1.0), custom(function = "validate_finite_f32"))]
     pub top_p: f32,
     /// Frequency-powered repetition penalty base in `[1.0, 2.0]`.
-    #[validate(range(min = 1.0, max = 2.0))]
+    #[validate(range(min = 1.0, max = 2.0), custom(function = "validate_finite_f32"))]
     pub penalty: f32,
     /// Trailing current-stage token window size in `0..=100` (`0` disables penalty).
     #[validate(range(min = 0, max = 100))]
@@ -588,6 +619,9 @@ mod tests {
 
         let l3 = Lyrics::new("[Verse]\nHello moonlight").ok();
         assert!(l3.as_ref().is_some_and(|l| !l.is_instrumental()));
+
+        let l4 = Lyrics::new("[Verse] Hello world [echo]").ok();
+        assert!(l4.as_ref().is_some_and(|l| !l.is_instrumental()));
     }
 
     #[test]
@@ -613,6 +647,12 @@ mod tests {
             ..SamplingParams::music_default()
         };
         assert!(bad.validate().is_err());
+
+        let nan_temp = SamplingParams {
+            temperature: f32::NAN,
+            ..SamplingParams::music_default()
+        };
+        assert!(nan_temp.validate().is_err());
     }
 
     proptest! {

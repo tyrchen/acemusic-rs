@@ -6,6 +6,7 @@
 
 pub mod context;
 pub mod error;
+pub mod gdn_attn;
 pub mod loader;
 pub mod ops;
 

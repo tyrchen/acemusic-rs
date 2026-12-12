@@ -138,6 +138,7 @@ fn compile_metal_to_air(
         .args([
             std_flag,
             "-O2",
+            "-fno-fast-math",
             cache_flag,
             "-I",
             include_dir.to_str().unwrap_or("."),

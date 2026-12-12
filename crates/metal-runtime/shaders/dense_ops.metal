@@ -11,6 +11,10 @@ using namespace mpp::tensor_ops;
 // and Looped-Transformer Orthogonal Boundary Injection (`clade:DES-438`).
 // ============================================================================
 
+inline float safe_silu(float x) {
+    return (x < -80.0f) ? 0.0f : (x / (1.0f + exp(-x)));
+}
+
 /// High-bandwidth BF16 matrix-vector multiply (`M == 1`):
 /// `y[n] = dot(x[0..K], w[n, 0..K]) + (has_bias ? bias[n] : 0)` (FP32 accumulate).
 /// Each simdgroup (32 lanes) computes 1 output row; 4 simdgroups (128 threads) per threadgroup.
@@ -404,7 +408,7 @@ kernel void rmsnorm_gated_bf16(
     for (uint d = tid; d < head_dim; d += tg_size) {
         float xv = x_f32[base + d];
         float zv = float(z_bf16[base + d]);
-        float silu_z = zv / (1.0f + exp(-zv));
+        float silu_z = safe_silu(zv);
         float normed = xv * inv_rms * float(weight[d]);
         y[base + d] = bfloat(normed * silu_z);
     }
@@ -422,8 +426,7 @@ kernel void swiglu_bf16(
     if (gid >= count) return;
     float g = float(gate[gid]);
     float u = float(up[gid]);
-    float s = g / (1.0f + exp(-g));
-    out[gid] = bfloat(s * u);
+    out[gid] = bfloat(safe_silu(g) * u);
 }
 
 /// Elementwise BF16 residual add: `out[i] = a[i] + b[i]` (FP32 accumulate, safe in-place).
@@ -461,6 +464,24 @@ kernel void f32_to_bf16(
 ) {
     if (gid >= count) return;
     dst[gid] = bfloat(src[gid]);
+}
+
+/// Per-column FP32 scaling of BF16 rows: `out[r, d] = bfloat(float(x[r, d]) * scale[d])`.
+/// Safe in-place (`x == out`).
+/// Grid: `(dim, num_rows, 1)`.
+kernel void scale_rows_bf16_by_f32(
+    device const bfloat* x [[buffer(0)]],
+    device const float* scale [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant uint& num_rows [[buffer(3)]],
+    constant uint& dim [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint r = gid.y;
+    if (d >= dim || r >= num_rows) return;
+    ulong idx = (ulong)r * (ulong)dim + (ulong)d;
+    out[idx] = bfloat(float(x[idx]) * scale[d]);
 }
 
 /// Looped Qwen3.5 boundary orthogonal injection (`clade:RES-186`):

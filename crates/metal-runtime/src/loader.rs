@@ -360,7 +360,27 @@ impl SafetensorsReader {
         };
 
         let bias = match bias_name {
-            Some(bname) if self.contains(bname) => Some(self.load_buffer(ctx, bname)?),
+            Some(bname) if self.contains(bname) => {
+                let binfo = self
+                    .tensors
+                    .get(bname)
+                    .ok_or_else(|| MetalError::Safetensors(format!("missing bias '{bname}'")))?;
+                if binfo.dtype != "BF16" {
+                    return Err(MetalError::Safetensors(format!(
+                        "expected BF16 bias '{bname}', got '{}'",
+                        binfo.dtype
+                    )));
+                }
+                if binfo.shape.as_slice() != [out_features] || binfo.byte_len != out_features * 2 {
+                    return Err(MetalError::Shape(format!(
+                        "bias '{bname}' shape {:?} ({}B) != [{out_features}] ({}B)",
+                        binfo.shape,
+                        binfo.byte_len,
+                        out_features * 2
+                    )));
+                }
+                Some(self.load_buffer(ctx, bname)?)
+            }
             _ => None,
         };
 
@@ -448,47 +468,90 @@ fn parse_shard_file(
             }
             continue;
         }
-        let entry: RawTensorEntry = serde_json::from_value(value)
-            .map_err(|e| MetalError::Safetensors(format!("invalid entry '{key}': {e}")))?;
-        let [start, end] = entry.data_offsets;
-        if end < start {
-            return Err(MetalError::Safetensors(format!(
-                "invalid data_offsets [{start}, {end}] for '{key}'"
-            )));
-        }
-        let byte_len = end - start;
-        let abs_offset = data_start
-            .checked_add(u64::try_from(start).unwrap_or(u64::MAX))
-            .ok_or_else(|| MetalError::Safetensors(format!("offset overflow for '{key}'")))?;
-        let abs_end = abs_offset
-            .checked_add(u64::try_from(byte_len).unwrap_or(u64::MAX))
-            .ok_or_else(|| MetalError::Safetensors(format!("end overflow for '{key}'")))?;
-        if abs_end > file_len {
-            return Err(MetalError::Safetensors(format!(
-                "tensor '{key}' exceeds file length ({abs_end} > {file_len})"
-            )));
-        }
-        tensors.insert(
-            key,
-            TensorInfo {
-                file_idx,
-                dtype: entry.dtype,
-                shape: entry.shape,
-                abs_offset,
-                byte_len,
-            },
-        );
+        let info = parse_tensor_entry(file_idx, &key, value, data_start, file_len)?;
+        tensors.insert(key, info);
     }
 
     Ok(file)
 }
 
+fn parse_tensor_entry(
+    file_idx: usize,
+    key: &str,
+    value: serde_json::Value,
+    data_start: u64,
+    file_len: u64,
+) -> MetalResult<TensorInfo> {
+    let entry: RawTensorEntry = serde_json::from_value(value)
+        .map_err(|e| MetalError::Safetensors(format!("invalid entry '{key}': {e}")))?;
+    let [start, end] = entry.data_offsets;
+    if end < start {
+        return Err(MetalError::Safetensors(format!(
+            "invalid data_offsets [{start}, {end}] for '{key}'"
+        )));
+    }
+    let byte_len = end - start;
+    if let Some(elem_bytes) = dtype_element_bytes(&entry.dtype) {
+        let expected_elems = entry
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| {
+                MetalError::Safetensors(format!("shape element overflow for '{key}'"))
+            })?;
+        let expected_bytes = expected_elems.checked_mul(elem_bytes).ok_or_else(|| {
+            MetalError::Safetensors(format!("shape byte size overflow for '{key}'"))
+        })?;
+        if expected_bytes != byte_len {
+            return Err(MetalError::Safetensors(format!(
+                "tensor '{key}' byte_len {byte_len} != shape {:?} * {elem_bytes} \
+                 ({expected_bytes})",
+                entry.shape
+            )));
+        }
+    }
+    let abs_offset = data_start
+        .checked_add(u64::try_from(start).unwrap_or(u64::MAX))
+        .ok_or_else(|| MetalError::Safetensors(format!("offset overflow for '{key}'")))?;
+    let abs_end = abs_offset
+        .checked_add(u64::try_from(byte_len).unwrap_or(u64::MAX))
+        .ok_or_else(|| MetalError::Safetensors(format!("end overflow for '{key}'")))?;
+    if abs_end > file_len {
+        return Err(MetalError::Safetensors(format!(
+            "tensor '{key}' exceeds file length ({abs_end} > {file_len})"
+        )));
+    }
+    Ok(TensorInfo {
+        file_idx,
+        dtype: entry.dtype,
+        shape: entry.shape,
+        abs_offset,
+        byte_len,
+    })
+}
+
+fn dtype_element_bytes(dtype: &str) -> Option<usize> {
+    match dtype {
+        "F64" | "I64" | "U64" => Some(8),
+        "F32" | "I32" | "U32" => Some(4),
+        "F16" | "BF16" | "I16" | "U16" => Some(2),
+        "I8" | "U8" | "F8_E4M3" | "F8_E5M2" | "BOOL" => Some(1),
+        _ => None,
+    }
+}
+
 fn pread_exact(file: &File, path: &Path, mut buf: &mut [u8], mut offset: u64) -> MetalResult<()> {
     while !buf.is_empty() {
-        let n = file.read_at(buf, offset).map_err(|source| MetalError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let n = match file.read_at(buf, offset) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(MetalError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
         if n == 0 {
             return Err(MetalError::Safetensors(format!(
                 "unexpected EOF reading '{}' at offset {offset}",
@@ -541,6 +604,15 @@ pub fn quantize_bf16_to_int8_g32(
         )));
     }
 
+    if let Some(ref b) = bias
+        && b.byte_len() < out_features.saturating_mul(2)
+    {
+        return Err(MetalError::Shape(format!(
+            "bias buffer too small: {}B < {}B",
+            b.byte_len(),
+            out_features.saturating_mul(2)
+        )));
+    }
     let (groups, rem) = weights.as_chunks::<QUANT_GROUP_SIZE>();
     if !rem.is_empty() {
         return Err(MetalError::Shape(
@@ -554,7 +626,13 @@ pub fn quantize_bf16_to_int8_g32(
     for group in groups {
         let mut max_abs = 0.0f32;
         for &v in group {
-            max_abs = max_abs.max(v.to_f32().abs());
+            let f = v.to_f32();
+            if !f.is_finite() {
+                return Err(MetalError::Safetensors(
+                    "non-finite BF16 weight encountered during INT8 quantization".to_owned(),
+                ));
+            }
+            max_abs = max_abs.max(f.abs());
         }
         let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
         let scale_bf16 = bf16::from_f32(scale);
@@ -609,6 +687,15 @@ pub fn quantize_bf16_to_int4_g32(
         )));
     }
 
+    if let Some(ref b) = bias
+        && b.byte_len() < out_features.saturating_mul(2)
+    {
+        return Err(MetalError::Shape(format!(
+            "bias buffer too small: {}B < {}B",
+            b.byte_len(),
+            out_features.saturating_mul(2)
+        )));
+    }
     let (groups, rem) = weights.as_chunks::<QUANT_GROUP_SIZE>();
     if !rem.is_empty() {
         return Err(MetalError::Shape(
@@ -621,18 +708,29 @@ pub fn quantize_bf16_to_int4_g32(
     let mut q_biases = Vec::with_capacity(groups.len());
 
     for group in groups {
-        let mut min_v = f32::INFINITY;
-        let mut max_v = f32::NEG_INFINITY;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
         for &v in group {
-            let f = v.to_f32();
+            let f = f64::from(v.to_f32());
+            if !f.is_finite() {
+                return Err(MetalError::Safetensors(
+                    "non-finite BF16 weight encountered during INT4 quantization".to_owned(),
+                ));
+            }
             min_v = min_v.min(f);
             max_v = max_v.max(f);
         }
         let span = max_v - min_v;
-        let scale_bf16 = bf16::from_f32(if span > 0.0 { span / 15.0 } else { 1.0 });
-        let bias_bf16 = bf16::from_f32(min_v);
-        let eff_scale = scale_bf16.to_f32();
-        let eff_bias = bias_bf16.to_f32();
+        #[allow(clippy::cast_possible_truncation)]
+        let scale_bf16 = bf16::from_f32(if span > 0.0 {
+            (span / 15.0) as f32
+        } else {
+            1.0
+        });
+        #[allow(clippy::cast_possible_truncation)]
+        let bias_bf16 = bf16::from_f32(min_v as f32);
+        let eff_scale = f64::from(scale_bf16.to_f32());
+        let eff_bias = f64::from(bias_bf16.to_f32());
         let inv = if span > 0.0 && eff_scale > 0.0 {
             1.0 / eff_scale
         } else {
@@ -646,7 +744,9 @@ pub fn quantize_bf16_to_int4_g32(
         for chunk in nib_chunks {
             let mut word = 0u32;
             for (nib, &val) in chunk.iter().enumerate() {
-                let q = ((val.to_f32() - eff_bias) * inv).round().clamp(0.0, 15.0);
+                let q = ((f64::from(val.to_f32()) - eff_bias) * inv)
+                    .round()
+                    .clamp(0.0, 15.0);
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let q_u32 = q as u32;
                 word |= (q_u32 & 0xF) << (nib * 4);
